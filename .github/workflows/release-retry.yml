@@ -1,7 +1,13 @@
 name: Release retry
 
 # Re-runs the failed jobs of a failed Release run on main, at most MAX_RERUNS
-# times (attempts 2 to MAX_RERUNS + 1).
+# times (attempts 2 to MAX_RERUNS + 1). A run whose jobs were cut at the 6 h job
+# limit is re-run too, although GitHub may conclude it "cancelled": each attempt
+# of a CUDA build resumes from the compiler cache of the previous one.
+#
+# The Release run dispatches this workflow with its run_id when an attempt ends
+# with a failed build (its request-retry job); this run waits until the Release
+# run has completed.
 #
 # "Re-run failed jobs" re-runs the failed and cancelled jobs together with every
 # job that depends on them, so the release job (skipped when one of its needs
@@ -23,6 +29,11 @@ on:
   schedule:
     - cron: '47 * * * *'
   workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Release run to re-run (default: the latest on main)'
+        required: false
+        type: string
 
 concurrency:
   group: release-retry
@@ -32,7 +43,7 @@ permissions:
   actions: write # re-run jobs
 
 env:
-  MAX_RERUNS: 3
+  MAX_RERUNS: 5
   RELEASE_WORKFLOW: release.yml
   RELEASE_BRANCH: main
   MAX_AGE_HOURS: 48 # the schedule path leaves older runs alone
@@ -42,12 +53,12 @@ env:
 jobs:
   retry:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
 
     steps:
       - name: Re-run failed jobs
         env:
-          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
         run: |
           set -euo pipefail
           if [ -n "$EVENT_RUN_ID" ]; then
@@ -63,15 +74,31 @@ jobs:
           fi
 
           # Current state, not the event payload: the other path may have re-run it already.
-          read -r status conclusion attempt created url < <(gh api "repos/$GH_REPO/actions/runs/$run_id" \
-            --jq '[.status, (.conclusion // "none"), .run_attempt, .created_at, .html_url] | @tsv')
+          # A run that asked for its own re-run is still finishing: wait for it (up to 20 min).
+          for ((i = 0; i < 40; i++)); do
+            read -r status conclusion attempt created url < <(gh api "repos/$GH_REPO/actions/runs/$run_id" \
+              --jq '[.status, (.conclusion // "none"), .run_attempt, .created_at, .html_url] | @tsv')
+            [ "$status" = completed ] || [ -z "$EVENT_RUN_ID" ] && break
+            sleep 30
+          done
           echo "Run $url: status $status, conclusion $conclusion, attempt $attempt, created $created"
 
           if [ "$status" != completed ]; then
             echo "Not re-running: the run is $status"
             exit 0
           fi
-          if [ "$conclusion" != failure ]; then
+          if [ "$conclusion" = cancelled ]; then
+            # Jobs stopped at the 6 h job limit end "cancelled", and GitHub may then conclude the
+            # whole run "cancelled". Such a run is re-run; one cancelled by hand is left alone.
+            cut=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "cancelled" and .started_at != null and .completed_at != null)
+                    | select((.completed_at | fromdate) - (.started_at | fromdate) >= 21300) | .name' | wc -l)
+            if [ "$cut" -eq 0 ]; then
+              echo "Not re-running: the run concluded cancelled and no job reached the 6 h limit"
+              exit 0
+            fi
+            echo "The run concluded cancelled with $cut job(s) stopped at the 6 h job limit"
+          elif [ "$conclusion" != failure ] && [ "$conclusion" != timed_out ]; then
             echo "Not re-running: the run concluded $conclusion"
             exit 0
           fi

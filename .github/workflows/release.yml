@@ -2354,3 +2354,33 @@ jobs:
 
           rm -rf artifact release
           echo "Uploaded $uploaded asset(s) to release $TAG"
+
+  request-retry:
+    # The schedule of release-retry.yml fires a few times a day at best, and workflow_run does not
+    # fire for runs started with GITHUB_TOKEN, so the run itself asks for its re-run when it ends.
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+
+    permissions:
+      actions: write # dispatch release-retry.yml
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    needs:
+      - windows-cpu
+      - windows-cpu-clang
+      - windows-cuda
+      - windows-cuda-clang
+      - ubuntu-22-cpu
+      - ubuntu-22-vulkan
+      - ubuntu-22-cuda
+      - macOS-arm64
+      - macOS-x64
+
+    steps:
+      - name: Ask release-retry.yml to re-run the failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh workflow run release-retry.yml --ref main -f run_id="$RUN_ID"
