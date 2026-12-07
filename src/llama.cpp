@@ -3313,6 +3313,16 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
         LLAMA_LOG_INFO("%s: f_attention_scale = %f\n", __func__, hparams.f_attention_scale);
     }
 
+    if (model.arch == LLM_ARCH_MINICPM5_MOE) {
+        LLAMA_LOG_INFO("%s: n_layer_dense_lead   = %d\n",     __func__, hparams.n_layer_dense_lead);
+        LLAMA_LOG_INFO("%s: n_ff_exp             = %d\n",     __func__, hparams.n_ff_exp);
+        LLAMA_LOG_INFO("%s: n_ff_shexp           = %d\n",     __func__, hparams.n_ff_shexp);
+        LLAMA_LOG_INFO("%s: n_expert_shared      = %d\n",     __func__, hparams.n_expert_shared);
+        LLAMA_LOG_INFO("%s: expert_weights_scale = %.1f\n",   __func__, hparams.expert_weights_scale);
+        LLAMA_LOG_INFO("%s: expert_weights_norm  = %d\n",     __func__, hparams.expert_weights_norm);
+        LLAMA_LOG_INFO("%s: expert_gating_func   = %s\n",     __func__, llama_expert_gating_func_name((llm_expert_gating_func_type) hparams.expert_gating_func));
+    }
+
     if (model.arch == LLM_ARCH_BAILINGMOE2 || model.arch == LLM_ARCH_BAILINGMOE3) {
         LLAMA_LOG_INFO("%s: n_layer_dense_lead   = %d\n",     __func__, hparams.n_layer_dense_lead);
         LLAMA_LOG_INFO("%s: n_ff_exp             = %d\n",     __func__, hparams.n_ff_exp);
@@ -4527,6 +4537,7 @@ static bool is_model_split_supported(const llama_model & model) {
         LLM_ARCH_MELLUM,
         LLM_ARCH_LAGUNA,
         LLM_ARCH_MUSE_GLIMMER,
+        LLM_ARCH_MINICPM5_MOE,
     };
     auto it =  k_supported.find(model.arch);
     return it != k_supported.end();
@@ -10045,6 +10056,7 @@ struct llama_context * llama_init_from_model(
     // this is necessary due to kv_self.n being padded later during inference
     cparams.n_ctx            = GGML_PAD(cparams.n_ctx, llama_kv_cache::get_padding(cparams.flash_attn));
 
+    int32_t dflash_rows = 0;
     if (llm_arch_is_dflash_family(model->arch)) {
         const int32_t query_capacity = cparams.dflash_query_capacity > 0
                 ? cparams.dflash_query_capacity
@@ -10054,6 +10066,7 @@ struct llama_context * llama_init_from_model(
         const int32_t physical_cross_ctx = model->dflash_swa_compress_cross_ctx(
                 logical_cross_ctx, cparams.swa_compress);
         ctx->dflash.visible_cross_ctx = physical_cross_ctx;
+        dflash_rows = query_capacity;
         LLAMA_LOG_INFO("%s: DFlash context logical_cross_ctx=%d physical_cross_ctx=%d query_capacity=%d window=%u\n",
                 __func__, logical_cross_ctx, physical_cross_ctx, query_capacity, model->hparams.n_swa);
     }
@@ -10070,6 +10083,9 @@ struct llama_context * llama_init_from_model(
     }
 
     cparams.n_ubatch         = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    if (cparams.n_ubatch < (uint32_t) dflash_rows) {
+        cparams.n_ubatch = std::min(cparams.n_batch, (uint32_t) dflash_rows);
+    }
 
     cparams.n_ctx_orig_yarn  = params.yarn_orig_ctx    != 0 ? params.yarn_orig_ctx    :
                                hparams.n_ctx_orig_yarn != 0 ? hparams.n_ctx_orig_yarn :
@@ -11006,6 +11022,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_MELLUM:
         case LLM_ARCH_MAPLE:
         case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_MINICPM5_MOE:   // NEOX (HF layout, no permutation)
         case LLM_ARCH_PHI2:
         case LLM_ARCH_PHI3:
         case LLM_ARCH_GEMMA:
