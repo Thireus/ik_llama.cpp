@@ -802,6 +802,10 @@ bool llama_context::update_cache_copies() {
     const int n_layer = model.mtp && cparams.mtp_op_type != MTP_OP_NONE ?
         model.hparams.n_layer : model.hparams.n_layer - model.hparams.nextn_predict_layers; //cache_copies.size()/2;
     auto layer_has_attention_kv = [&](int il) {
+        // Dory alternates attention (even physical module) and MLP (odd); MLP modules have no KV
+        if (model.arch == LLM_ARCH_DORY) {
+            return model.hparams.phys_layer(il) % 2 == 0;
+        }
         return !model.hparams.is_recurrent(il);
     };
 
@@ -1527,6 +1531,11 @@ static bool llama_kv_cache_init(
     int n_kv_active_layers = 0;
     const int n_mtp_first_layer = hparams.n_layer - hparams.nextn_predict_layers;
     for (int i = 0; i < (int) n_layer; i++) {
+        if (model.arch == LLM_ARCH_DORY && i%2 != 0) {
+            cache.k_l.push_back(nullptr);
+            cache.v_l.push_back(nullptr);
+            continue;
+        }
         // For MTP-only context, skip KV allocation for non-MTP layers
         if (cparams.mtp_op_type != MTP_OP_NONE && i < n_mtp_first_layer) {
             cache.k_l.push_back(nullptr);
@@ -2933,7 +2942,7 @@ static bool llama_kv_cache_seq_rm(
 
     const bool has_qnext_state = llama_kv_has_qnext_state_storage(cache);
 
-    for (uint32_t i = 0; i < cache.size; ++i) {
+    for (uint32_t i = 0; i < cache.used_max; ++i) {
         if (cache.cells[i].pos >= p0 && cache.cells[i].pos < p1) {
             if (seq_id < 0) {
                 cache.cells[i].seq_id.clear();
@@ -3155,7 +3164,7 @@ static void llama_kv_cache_seq_div(
 static llama_pos llama_kv_cache_seq_pos_max(const struct llama_kv_cache & cache, llama_seq_id seq_id) {
     llama_pos result = 0;
 
-    for (uint32_t i = 0; i < cache.size; ++i) {
+    for (uint32_t i = 0; i < cache.used_max; ++i) {
         if (cache.cells[i].has_seq_id(seq_id)) {
             result = std::max(result, cache.cells[i].pos);
         }
@@ -4484,6 +4493,120 @@ static void llm_scale_gate_inp_s(llama_model & model, bool uses_mmap) {
             }
         }
     }
+}
+
+// Dory (nGPT): fold the constant per-channel rescales into their vectors once at
+// load instead of recomputing them on every graph pass (the looped stack visits
+// each physical module n_loops times):
+//   sqk'     = (attn_qk_scale   * sqrt(head_dim)/init_std)^2
+//   s_gate'  = (attn_gate_scale * n_embd^0.25/init_std)^2
+//   rate     = |residual_alpha  * alpha_init/init_std|
+//   logit_s' = output_scale     / init_std
+// Stored as F32 and computed with the same float ops the runtime ggml_scale /
+// ggml_sqr / ggml_abs used, so logits are bit-identical. build_dory then just
+// multiplies by the folded weight.
+static void llm_fold_dory_scales(llama_model & model) {
+    const auto & hparams = model.hparams;
+    const float init_std     = hparams.f_norm_eps;
+    // same constants build_dory used: the context scalar is n_embd_head_k(0)
+    const float sqk_scale    = std::sqrt((float) hparams.n_embd_head_k(0)) / init_std;
+    const float s_gate_scale = std::pow((float) hparams.n_embd, 0.25f) / init_std;
+    const float lambda_scale = hparams.f_norm_rms_eps / init_std;
+    const float logit_factor = 1.0f / init_std;
+
+    // per-tensor transform: SQUARE = (x*c)^2, ABS_SCALE = |x*c|, SCALE = x*c
+    enum fold_kind { SQUARE, ABS_SCALE, SCALE };
+    struct fold_entry { ggml_tensor * t; float c; fold_kind kind; };
+
+    // loop slots alias the physical tensors — fold each distinct tensor once
+    std::unordered_set<const ggml_tensor *> seen;
+    std::vector<fold_entry> todo;
+    for (auto & l : model.layers) {
+        for (const auto & tc : {fold_entry{l.attn_qk_scale,   sqk_scale,    SQUARE},
+                                fold_entry{l.attn_gate_scale, s_gate_scale, SQUARE},
+                                fold_entry{l.attn_resid_alpha, lambda_scale, ABS_SCALE},
+                                fold_entry{l.ffn_resid_alpha,  lambda_scale, ABS_SCALE}}) {
+            if (tc.t && !seen.count(tc.t)) {
+                seen.insert(tc.t);
+                todo.push_back(tc);
+            }
+        }
+    }
+    if (model.output_s && !seen.count(model.output_s)) {
+        seen.insert(model.output_s);
+        todo.push_back(fold_entry{model.output_s, logit_factor, SCALE});
+    }
+    if (todo.empty()) {
+        return;
+    }
+
+    // folded F32 vectors live in aux_buffer: mmap pages are read-only and
+    // BF16 -> F32 grows, so host tensors are never rewritten in place
+    size_t n_floats = 0;
+    for (const auto & tc : todo) {
+        GGML_ASSERT(tc.t->extra == nullptr); // Dory does not support -sm graph splits
+        n_floats += ggml_nelements(tc.t);
+    }
+    const size_t host_begin = model.aux_buffer.size();
+    model.aux_buffer.resize(host_begin + n_floats);
+    float * host_ptr = model.aux_buffer.data() + host_begin;
+
+    for (const auto & tc : todo) {
+        ggml_tensor * t = tc.t;
+        const float c = tc.c;
+        const int64_t n = ggml_nelements(t);
+        const auto tt = ggml_internal_get_type_traits(t->type);
+
+        std::vector<float> vals(n);
+        const void * src = t->data;
+        std::vector<uint8_t> raw;
+        if (!ggml_backend_buffer_is_host(t->buffer)) {
+            raw.resize(ggml_nbytes(t));
+            ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+            src = raw.data();
+        }
+        if (t->type == GGML_TYPE_F32) {
+            std::memcpy(vals.data(), src, n*sizeof(float)); // F32 has no to_float
+        } else {
+            GGML_ASSERT(tt.to_float != nullptr);
+            tt.to_float(src, vals.data(), n);
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            vals[i] *= c;
+            if (tc.kind == SQUARE)         vals[i] *= vals[i];
+            else if (tc.kind == ABS_SCALE) vals[i] = std::fabs(vals[i]);
+        }
+
+        // Switch to F32 BEFORE any write: the device branch below calls
+        // ggml_backend_tensor_set(), whose bounds check uses ggml_nbytes(t) --
+        // still the original (e.g. BF16) size until type/nb are updated.
+        t->type  = GGML_TYPE_F32;
+        t->nb[0] = sizeof(float);
+        for (int j = 1; j < GGML_MAX_DIMS; ++j) {
+            t->nb[j] = t->nb[j-1]*t->ne[j-1];
+        }
+
+        if (ggml_backend_buffer_is_host(t->buffer)) {
+            std::memcpy(host_ptr, vals.data(), n*sizeof(float));
+            t->data = host_ptr;
+            host_ptr += n;
+        } else {
+            // the old device buffer is sized for the original (possibly BF16)
+            // type; allocate a fresh F32 one of the same buft, owned via model.bufs
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(
+                    ggml_backend_buffer_get_type(t->buffer), n*sizeof(float));
+            if (!buf) {
+                throw std::runtime_error("dory: failed to allocate folded scale buffer");
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            model.bufs.push_back(buf);
+            t->buffer = buf;
+            t->data   = ggml_backend_buffer_get_base(buf);
+            ggml_backend_tensor_set(t, vals.data(), 0, n*sizeof(float));
+        }
+    }
+    LLAMA_LOG_INFO("============ %s: folded constant nGPT rescales into %zu vectors (now F32)\n",
+            __func__, todo.size());
 }
 
 // Mainline GGUFs store the MiniMax-M3 indexer projections as F32, although their values are usually exact in BF16.
@@ -5879,6 +6002,9 @@ static bool llm_load_tensors(
     if (model.arch == LLM_ARCH_GEMMA4) {
         llm_scale_gate_inp_s(model, use_mmap_buffer);
     }
+    if (!dry_run && model.arch == LLM_ARCH_DORY) {
+        llm_fold_dory_scales(model);
+    }
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
@@ -6613,33 +6739,47 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         for (int32_t j = 0; j < n_kv; ++j) {
             base_bias[j] = blk_of[j] < 0 ? h_inf : h_zero;
         }
-        const llama_seq_id seq0 = batch.n_tokens > 0 ? batch.seq_id[0][0] : 0;
-        std::vector<uint8_t> in_seq0(n_kv);
-        for (int32_t j = 0; j < n_kv; ++j) {
-            in_seq0[j] = kv_self.cells[j].has_seq_id(seq0);
+
+        // 1. Collect active cells per sequence ID appearing in `batch` and build flat cell -> ordinal lookup
+        std::unordered_map<llama_seq_id, std::vector<int32_t>> seq_ord_tables;
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = batch.seq_id[i][0];
+            if (seq_ord_tables.find(s) == seq_ord_tables.end()) {
+                std::vector<int32_t> ord_of_cell(n_kv, -1);
+                int32_t ord = 0;
+                for (int32_t j = 0; j < n_kv; ++j) {
+                    if (!kv_self.cells[j].is_empty() && kv_self.cells[j].has_seq_id(s)) {
+                        ord_of_cell[j] = ord++;
+                    }
+                }
+                seq_ord_tables.emplace(s, std::move(ord_of_cell));
+            }
         }
+
         auto fill_bias = [&](int32_t i0, int32_t i1) {
             for (int32_t i = i0; i < i1; ++i) {
-                // n_kv times n_tokens reaches 2^31 at the model's full context, so index wide
-                ggml_half * cur_bias = dst_bias + (size_t) i*n_kv;
+                ggml_half * cur_bias = dst_bias + (size_t) i * n_kv;
 
-                const llama_pos    q          = batch.pos[i];
-                const llama_seq_id seq        = batch.seq_id[i][0];
-                const llama_pos    tail_start = (q + 1)/r*r;
+                const llama_pos    q           = batch.pos[i];
+                const llama_seq_id seq         = batch.seq_id[i][0];
+                const int32_t *    ord_of_cell = seq_ord_tables[seq].data();
+                const int32_t      qc          = (int32_t) kv_self.head + i;
+                const int32_t      tail_start  = ((qc + 1) / r) * r;
 
                 const llama_pos * pos_j  = cell_pos.data();
                 const ggml_half * base_j = base_bias.data();
-                auto visible = [&](int32_t j) {
-                    return pos_j[j] >= 0 && pos_j[j] <= q && (seq == seq0 ? in_seq0[j] : kv_self.cells[j].has_seq_id(seq));
-                };
+
                 for (int32_t j = 0; j < n_kv; ++j) {
-                    cur_bias[j] = !visible(j) ? h_inf
-                                : pos_j[j] >= tail_start ? h_boost // max. fp16 value in case math is done with fp16 precision
-                                : base_j[j];
+                    const int32_t j_ord = ord_of_cell[j];
+                    const bool vis = (j_ord >= 0) && (pos_j[j] >= 0) && (pos_j[j] <= q);
+                    cur_bias[j] = !vis ? h_inf : j >= tail_start && j <= qc ? h_boost : base_j[j];
                 }
-                int32_t n_spare = r - 1 - (q + 1 - tail_start);
+
+                int32_t n_spare = (r - 1) - (qc + 1 - tail_start);
                 for (int32_t j = n_kv - 1; j >= 0 && n_spare > 0; --j) {
-                    if (!visible(j)) {
+                    const int32_t j_ord = ord_of_cell[j];
+                    const bool vis = (j_ord >= 0) && (pos_j[j] >= 0) && (pos_j[j] <= q);
+                    if (!vis) {
                         cur_bias[j] = h_boost;
                         --n_spare;
                     }
@@ -11285,6 +11425,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_LFM2MOE:
         case LLM_ARCH_LFM3:
         case LLM_ARCH_SPARK2_5:
+        case LLM_ARCH_DORY:
             return LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_QWEN2VL:
