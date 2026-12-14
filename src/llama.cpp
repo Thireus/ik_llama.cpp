@@ -1041,6 +1041,9 @@ static inline uint32_t llama_kv_v_row_embd(
     if (model.arch == LLM_ARCH_OPENPANGU) {
         return hparams.n_lora_kv;
     }
+    if (model.arch == LLM_ARCH_KIMI_K3) {
+        return hparams.n_lora_kv;
+    }
 
     // qwen3next recurrent state is stored in a dedicated V-cache tail (per sequence),
     // so per-token V rows include only attention values.
@@ -1746,11 +1749,13 @@ static bool llama_kv_cache_init(
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
             } else {
                 k = ggml_new_tensor_2d(ctx, this_type_k, n_embd_head_k, n_head_kv*cache.rows(i));
-                if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
-                    LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
-                    return false;
+                if (model.arch != LLM_ARCH_KIMI_K3) {
+                    if (!cparams.flash_attn && ggml_is_quantized(this_type_v)) {
+                        LLAMA_LOG_ERROR("%s: V cache quantization requires flash_attn (layer %d)\n", __func__, i);
+                        return false;
+                    }
+                    v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
                 }
-                v = ggml_new_tensor_1d(ctx, this_type_v, v_ne);
             }
 
             if (model.arch == LLM_ARCH_INKLING2_LOOP) {
@@ -1855,10 +1860,12 @@ static bool llama_kv_cache_init(
                 split_v_l.ggml.split_dim = 0;
                 split_v_l.ggml.splits    = split_v_l.tensor_splits.data();
                 k->extra = (void *)&split_k_l.ggml;
-                v->extra = (void *)&split_v_l.ggml;
+                if (v) {
+                    v->extra = (void *)&split_v_l.ggml;
+                }
             }
             cache.k_l.push_back(k);
-            if (!is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
+            if (v && !is_dsv4_k_only && model.arch != LLM_ARCH_OPENPANGU) {
                 cache.v_l.push_back(v);
             }
         }
@@ -5060,6 +5067,16 @@ static const llama_mmap * llama_mapping_for_data(const llama_mmaps & mappings, c
     return nullptr;
 }
 
+// Kimi-K3 reads V from the latent MLA cache; MLA=0 and MLA=1 without flash
+// attention would read a V cache that K3 never allocates.
+static int llama_fix_mla_attn(const llama_model & model, int mla_attn, bool flash_attn) {
+    if (model.arch == LLM_ARCH_KIMI_K3 && (mla_attn == 0 || (mla_attn == 1 && !flash_attn))) {
+        LLAMA_LOG_WARN("Kimi-K3: mla_attn=%d without the latent V path is not supported, using 3\n", mla_attn);
+        return 3;
+    }
+    return mla_attn;
+}
+
 // Returns false if canceled by progress_callback
 static bool llm_load_tensors(
         llama_model_loader & ml,
@@ -5095,6 +5112,8 @@ static bool llm_load_tensors(
     constexpr size_t k_default_mem_margin = 1024 * 1024 * 1024;
 
     auto & hparams = model.hparams;
+
+    mla_attn = llama_fix_mla_attn(model, mla_attn, flash_attn);
 
     if (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         auto & all_models = llama_all_loaded_models();
@@ -6359,27 +6378,12 @@ static void llama_kv_prev_tokens(const llama_kv_cache & kv, const llama_batch & 
 static constexpr llama_token DSV41_IMAGE_TOKEN_ID = 129264;
 
 static void llama_prefetch_rows(const llama_mmaps & mappings, const ggml_tensor * w, const int32_t * ids, int n) {
-#if defined(__linux__) || defined(__APPLE__)
     if (!w || !w->data || !w->buffer || !ggml_backend_buffer_is_host(w->buffer)) {
         return;
     }
-    const auto * mapping = llama_mapping_for_data(mappings, w->data);
-    if (!mapping || mapping->is_anonymous()) {
-        return;
+    if (const auto * mapping = llama_mapping_for_data(mappings, w->data)) {
+        mapping->prefetch_rows(w->data, w->nb[1], w->ne[1], ids, n);
     }
-    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
-    for (int i = 0; i < n; ++i) {
-        const uintptr_t a     = (uintptr_t) w->data + (size_t) ids[i] * w->nb[1];
-        const uintptr_t first = a & ~(uintptr_t) (page - 1);
-        const uintptr_t last  = (a + w->nb[1] + page - 1) & ~(uintptr_t) (page - 1);
-        posix_madvise((void *) first, last - first, POSIX_MADV_WILLNEED);
-    }
-#else
-    GGML_UNUSED(mappings);
-    GGML_UNUSED(w);
-    GGML_UNUSED(ids);
-    GGML_UNUSED(n);
-#endif
 }
 
 // DeepSeek-V4.1 engram row indices for one engram layer: map every token through the
@@ -10684,6 +10688,11 @@ struct llama_context * llama_init_from_model(
         llama_free(ctx);
         return nullptr;
     }
+    if (model->arch == LLM_ARCH_KIMI_K3 && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
+        LLAMA_LOG_ERROR("%s: Kimi-K3 does not support split mode 'graph'; use split mode 'layer'\n", __func__);
+        llama_free(ctx);
+        return nullptr;
+    }
     cparams.prefetch_experts = params.prefetch_experts;
     cparams.k_cache_hadamard = params.k_cache_hadamard;
     cparams.v_cache_hadamard = params.v_cache_hadamard;
@@ -10796,6 +10805,8 @@ struct llama_context * llama_init_from_model(
     if (params.seed == LLAMA_DEFAULT_SEED) {
         params.seed = time(NULL);
     }
+
+    cparams.mla_attn = llama_fix_mla_attn(*model, cparams.mla_attn, cparams.flash_attn);
 
     if (!model->is_mla_model() && cparams.mla_attn != 0) {
         cparams.mla_attn = 0;
@@ -11626,6 +11637,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_JAIS:
+        case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_GLM5NEXT:
         case LLM_ARCH_GLM5NEXT_DASHED:
         case LLM_ARCH_RAON1_NANO:
@@ -16007,14 +16019,18 @@ static int32_t llama_chat_apply_template_internal(
         // IBM Granite template
         for (const auto & message : chat) {
             std::string role(message->role);
+            const bool tool_call = role == "assistant_tool_call";
+            if (tool_call) {
+                role = "assistant";
+            }
             ss << "<|start_of_role|>" << role << "<|end_of_role|>";
-            if (role == "assistant_tool_call") {
+            if (tool_call) {
                 ss << "<|tool_call|>";
             }
             ss << message->content << "<|end_of_text|>\n";
         }
         if (add_ass) {
-            ss << "<|start_of_role|>assistant<|end_of_role|>\n";
+            ss << "<|start_of_role|>assistant<|end_of_role|>";
         }
     } else if (tmpl == LLM_CHAT_TEMPLATE_GIGACHAT) {
         // GigaChat template
