@@ -333,7 +333,7 @@ if (GGML_CUDA)
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
             add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
         else()
-            file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q4_0-q4_0.cu")
+            file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*hs128-q4_0-q4_0.cu")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
             file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q8_0-q8_0.cu")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
@@ -341,9 +341,9 @@ if (GGML_CUDA)
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
             file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q8_0-iq4_nl.cu")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
-            file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*iq4_nl-iq4_nl.cu")
+            file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*hs128-iq4_nl-iq4_nl.cu")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
-            file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q6_0-q5_0.cu")
+            file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*hs128-q6_0-q5_0.cu")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
             file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q8_0-q6_0.cu")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
@@ -522,7 +522,7 @@ if (GGML_HIPBLAS)
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
     else()
-        file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q4_0-q4_0.cu")
+        file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*hs128-q4_0-q4_0.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q8_0-q8_0.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
@@ -530,9 +530,9 @@ if (GGML_HIPBLAS)
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q8_0-iq4_nl.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
-        file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*iq4_nl-iq4_nl.cu")
+        file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*hs128-iq4_nl-iq4_nl.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
-        file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q6_0-q5_0.cu")
+        file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*hs128-q6_0-q5_0.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*q8_0-q6_0.cu")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
@@ -1423,6 +1423,7 @@ add_library(ggml
             ggml-quants.h
             ggml-utils.h
             ggml-impl.h
+            ${GGML_SOURCES_IQK_MM}    ${GGML_HEADERS_IQK_MM}
             ${GGML_SOURCES_CUDA}      ${GGML_HEADERS_CUDA}
             ${GGML_SOURCES_METAL}     ${GGML_HEADERS_METAL}
             ${GGML_SOURCES_RPC}       ${GGML_HEADERS_RPC}
@@ -1431,7 +1432,6 @@ add_library(ggml
             ${GGML_SOURCES_VULKAN}    ${GGML_HEADERS_VULKAN}
             ${GGML_SOURCES_ROCM}      ${GGML_HEADERS_ROCM}
             ${GGML_SOURCES_BLAS}      ${GGML_HEADERS_BLAS}
-            ${GGML_SOURCES_IQK_MM}    ${GGML_HEADERS_IQK_MM}
             ${GGML_SOURCES_IQK}       ${GGML_HEADERS_IQK}
             ${GGML_SOURCES_CANN}      ${GGML_HEADERS_CANN}
             )

@@ -403,15 +403,21 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 
     ~ggml_cuda_pool_leg() {
+        trim();
+        GGML_ASSERT(pool_size == 0);
+    }
+
+    void trim() override {
         ggml_cuda_set_device(device);
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
                 CUDA_CHECK(cudaFree(b.ptr));
                 pool_size -= b.size;
+                b.ptr = nullptr;
+                b.size = 0;
             }
         }
-        GGML_ASSERT(pool_size == 0);
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -456,7 +462,16 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
-        CUDA_CHECK(ggml_cuda_device_malloc(&ptr, look_ahead_size, device));
+        cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            trim();
+            err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+        }
+        if (err == cudaErrorMemoryAllocation) {
+            throw std::runtime_error("CUDA out of memory in ggml_cuda_pool_leg::alloc");
+        }
+        CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
 #ifdef DEBUG_CUDA_MALLOC
@@ -492,6 +507,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     size_t pool_used = 0;
     size_t pool_size = 0;
     size_t granularity;
+    std::vector<size_t> mappings;
 
     explicit ggml_cuda_pool_vmm(int device) :
         device(device),
@@ -502,6 +518,18 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         if (pool_addr != 0) {
             CU_CHECK(cuMemUnmap(pool_addr, pool_size));
             CU_CHECK(cuMemAddressFree(pool_addr, CUDA_POOL_VMM_MAX_SIZE));
+        }
+        mappings.clear();
+    }
+
+    void trim() override {
+        // Unmap whole mappings from the tail while they are entirely unused.
+        // cuMemUnmap requires whole mappings; partial unmaps fail with INVALID_VALUE.
+        while (!mappings.empty() && pool_size - mappings.back() >= pool_used) {
+            const size_t sz = mappings.back();
+            CU_CHECK(cuMemUnmap(pool_addr + pool_size - sz, sz));
+            pool_size -= sz;
+            mappings.pop_back();
         }
     }
 
@@ -525,32 +553,52 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = device;
             CUmemGenericAllocationHandle handle;
-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
-
-            // reserve virtual address space (if not already reserved)
-            if (pool_addr == 0) {
-                CU_CHECK(cuMemAddressReserve(&pool_addr, CUDA_POOL_VMM_MAX_SIZE, 0, 0, 0));
+            CUresult res = cuMemCreate(&handle, reserve_size, &prop, 0);
+            if (res == CUDA_ERROR_OUT_OF_MEMORY) {
+                // Release the unused tail of the pool and retry once.
+                trim();
+                avail = pool_size - pool_used;
+                if (size > avail) {
+                    reserve_size = size - avail;
+                    reserve_size = granularity * ((reserve_size + granularity - 1) / granularity);
+                    GGML_ASSERT(pool_size + reserve_size <= CUDA_POOL_VMM_MAX_SIZE);
+                    res = cuMemCreate(&handle, reserve_size, &prop, 0);
+                } else {
+                    res = CUDA_SUCCESS;
+                }
             }
+            if (res == CUDA_SUCCESS && size > avail) {
+                // reserve virtual address space (if not already reserved)
+                if (pool_addr == 0) {
+                    CU_CHECK(cuMemAddressReserve(&pool_addr, CUDA_POOL_VMM_MAX_SIZE, 0, 0, 0));
+                }
 
-            // map at the end of the pool
-            CU_CHECK(cuMemMap(pool_addr + pool_size, reserve_size, 0, handle, 0));
+                // map at the end of the pool
+                CU_CHECK(cuMemMap(pool_addr + pool_size, reserve_size, 0, handle, 0));
+                mappings.push_back(reserve_size);
 
-            // the memory allocation handle is no longer needed after mapping
-            CU_CHECK(cuMemRelease(handle));
+                // the memory allocation handle is no longer needed after mapping
+                CU_CHECK(cuMemRelease(handle));
 
-            // set access
-            CUmemAccessDesc access = {};
-            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            access.location.id = device;
-            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            CU_CHECK(cuMemSetAccess(pool_addr + pool_size, reserve_size, &access, 1));
+                // set access
+                CUmemAccessDesc access = {};
+                access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                access.location.id = device;
+                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                CU_CHECK(cuMemSetAccess(pool_addr + pool_size, reserve_size, &access, 1));
 
-            // add to the pool
-            pool_size += reserve_size;
+                // add to the pool
+                pool_size += reserve_size;
 
-            //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
-            //       device, (unsigned long long) (pool_size/1024/1024),
-            //       (unsigned long long) (reserve_size/1024/1024));
+                //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
+                //       device, (unsigned long long) (pool_size/1024/1024),
+                //       (unsigned long long) (reserve_size/1024/1024));
+            } else if (res != CUDA_SUCCESS) {
+                if (res == CUDA_ERROR_OUT_OF_MEMORY) {
+                    throw std::runtime_error("CUDA out of memory in ggml_cuda_pool_vmm::alloc");
+                }
+                CU_CHECK(res);
+            }
         }
 
         GGML_ASSERT(pool_addr != 0);
@@ -3584,12 +3632,76 @@ static inline bool prepare_row_mappigs(ggml_backend_cuda_context& ctx, int64_t n
     return is_ser;
 }
 
+template <typename src_t, bool row_warp>
+static __global__ void k_mul_mat_id_thin(int ne00, int ne01, int channels,
+        const char * x, const char * y, const char * ids, char * z,
+        size_t nb01, size_t nb02, size_t nb11, size_t nb12, size_t nbi0, size_t nbi1, size_t nb1, size_t nb2) {
+    const int slot  = blockIdx.y;
+    const int token = blockIdx.z;
+    const int expert = *(const int *)(ids + size_t(token)*nbi1 + size_t(slot)*nbi0);
+    const float * a = (const float *)(y + size_t(slot%channels)*nb11 + size_t(token)*nb12);
+    float * dst = (float *)(z + size_t(token)*nb2 + size_t(slot)*nb1);
+    if constexpr (row_warp) {
+        const int r = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+        if (r >= ne01) return;
+        const src_t * row = (const src_t *)(x + size_t(expert)*nb02 + size_t(r)*nb01);
+        float sum = 0;
+        for (int i = threadIdx.x % WARP_SIZE; i < ne00; i += WARP_SIZE) {
+            sum += ggml_cuda_cast<float, src_t>(row[i]) * a[i];
+        }
+        sum = warp_reduce_sum(sum);
+        if (threadIdx.x % WARP_SIZE == 0) dst[r] = sum;
+    } else {
+        const int r = blockIdx.x*blockDim.x + threadIdx.x;
+        if (r >= ne01) return;
+        const src_t * row = (const src_t *)(x + size_t(expert)*nb02 + size_t(r)*nb01);
+        float sum = 0;
+        for (int i = 0; i < ne00; ++i) {
+            sum += ggml_cuda_cast<float, src_t>(row[i]) * a[i];
+        }
+        dst[r] = sum;
+    }
+}
+
+static bool ggml_cuda_mul_mat_id_thin_ok(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const int rank = std::min((int) src0->ne[0], (int) src0->ne[1]);
+    return dst->op_params[10] && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+        rank <= 128 && rank*(int) dst->src[2]->ne[1] <= 16384;
+}
+
+static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    const bool row_warp = src0->ne[0] > 64;
+    constexpr int nth = 256;
+    const int per_block = row_warp ? nth/WARP_SIZE : nth;
+    const dim3 grid(((int) src0->ne[1] + per_block - 1)/per_block, ids->ne[0], ids->ne[1]);
+    auto launch = [&](auto kernel) {
+        kernel<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], src1->ne[1],
+            (const char *)src0->data, (const char *)src1->data, (const char *)ids->data, (char *)dst->data,
+            src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2], ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2]);
+    };
+    switch (src0->type) {
+        case GGML_TYPE_F32:  row_warp ? launch(k_mul_mat_id_thin<float, true>)       : launch(k_mul_mat_id_thin<float, false>);       break;
+        case GGML_TYPE_F16:  row_warp ? launch(k_mul_mat_id_thin<half, true>)        : launch(k_mul_mat_id_thin<half, false>);        break;
+        default:             row_warp ? launch(k_mul_mat_id_thin<nv_bfloat16, true>) : launch(k_mul_mat_id_thin<nv_bfloat16, false>); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * next) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
     const ggml_tensor * ids  = dst->src[2];
 
     if ((src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128) && ggml_cuda_mul_mat_id_f8(ctx, dst)) return false;
+
+    if (ggml_cuda_mul_mat_id_thin_ok(dst)) {
+        ggml_cuda_mul_mat_id_thin(ctx, dst);
+        return false;
+    }
 
     CUDA_CHECK(cudaMemsetAsync((char *)dst->data, 0, ggml_nbytes(dst), ctx.stream()));
 
@@ -5698,7 +5810,7 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_cuda_graph 
             break;
         }
 
-        if (node->op == GGML_OP_MUL_MAT_ID && (node->ne[2] != 1 || node->src[2]->ne[0] != 1)) {
+        if (node->op == GGML_OP_MUL_MAT_ID && (node->ne[2] != 1 || node->src[2]->ne[0] != 1) && !ggml_cuda_mul_mat_id_thin_ok(node)) {
             use_cuda_graph = false; // This node type is not supported by CUDA graph capture
 #ifndef NDEBUG
             GGML_CUDA_LOG_DEBUG("%s(%s): disabling CUDA graphs due to unsupported node type %ld %ld\n",
@@ -5908,7 +6020,31 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
 
     if (use_cuda_graph) {
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
-            CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+            cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                GGML_CUDA_LOG_WARN("%s: cudaGraphInstantiate failed (%s), disabling CUDA graphs and evaluating directly\n",
+                        __func__, cudaGetErrorString(err));
+                graph->disable_due_to_failed_graph_capture = true;
+                if (graph->graph != nullptr) {
+                    cudaGraphDestroy(graph->graph);
+                    graph->graph = nullptr;
+                }
+                // Evaluate the graph directly instead of launching the failed graph.
+                // The capture left graph_cpynode_index at the number of copy nodes;
+                // reset it so the copy kernels index cpy_dest_ptrs from the start.
+                graph->graph_cpynode_index = 0;
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    ggml_tensor * node = cgraph->nodes[i];
+                    if (ggml_is_noop(node)) continue;
+                    bool ok = ggml_cuda_compute_forward(*cuda_ctx, node, cgraph, i);
+                    if (!ok) {
+                        GGML_CUDA_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                    }
+                    GGML_ASSERT(ok);
+                }
+                return;
+            }
         }
         if (cuda_graph_update_required) { // Update graph executable
             update_cuda_graph_executable(graph);
@@ -6009,7 +6145,32 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     bool graph_evaluated_or_captured = false;
 
-    evaluate_and_capture_cuda_graph(cuda_ctx, cgraph, graph_evaluated_or_captured, use_cuda_graph, cuda_graph_update_required);
+    try {
+        evaluate_and_capture_cuda_graph(cuda_ctx, cgraph, graph_evaluated_or_captured, use_cuda_graph, cuda_graph_update_required);
+    } catch (...) {
+        // If an exception escaped while the stream was capturing, end the capture
+        // before propagating so the caller can retry.
+        cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+        if (use_cuda_graph && cuda_graph_update_required &&
+            cudaStreamIsCapturing(cuda_ctx->stream(), &capture_status) == cudaSuccess &&
+            capture_status != cudaStreamCaptureStatusNone) {
+            cudaGraph_t captured = nullptr;
+            cudaStreamEndCapture(cuda_ctx->stream(), &captured);
+            if (captured != nullptr) {
+                cudaGraphDestroy(captured);
+            }
+#ifdef USE_CUDA_GRAPH
+            if (graph != nullptr) {
+                graph->disable_due_to_failed_graph_capture = true;
+            }
+#endif
+            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+            if (--ggml_cuda_lock_counter == 0) {
+                ggml_cuda_lock_cv.notify_all();
+            }
+        }
+        throw;
+    }
 
     return GGML_STATUS_SUCCESS;
 }

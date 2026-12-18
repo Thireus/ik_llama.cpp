@@ -554,6 +554,8 @@ int64_t ggml_cycles_per_ms(void) {
 static wchar_t * ggml_mbstowcs(const char * mbs) {
     int wlen = MultiByteToWideChar(CP_UTF8, 0, mbs, -1, NULL, 0);
     if (!wlen) {
+        GGML_PRINT("%s: failed to convert UTF-8 string to wide char (error %lu)\n",
+                __func__, (unsigned long)GetLastError());
         errno = EINVAL;
         return NULL;
     }
@@ -561,6 +563,8 @@ static wchar_t * ggml_mbstowcs(const char * mbs) {
     wchar_t * wbuf = GGML_MALLOC(wlen * sizeof(wchar_t));
     wlen = MultiByteToWideChar(CP_UTF8, 0, mbs, -1, wbuf, wlen);
     if (!wlen) {
+        GGML_PRINT("%s: failed to convert UTF-8 string to wide char (error %lu)\n",
+                __func__, (unsigned long)GetLastError());
         GGML_FREE(wbuf);
         errno = EINVAL;
         return NULL;
@@ -6335,7 +6339,7 @@ struct ggml_tensor * ggml_set_i32 (struct ggml_tensor * tensor, int32_t value) {
             } break;
         case GGML_TYPE_BF16:
             {
-                assert(tensor->nb[0] == sizeof(ggml_fp16_t));
+                assert(tensor->nb[0] == sizeof(ggml_bf16_t));
                 for (int i = 0; i < n; i++) {
                     ggml_vec_set_bf16(nc, (ggml_bf16_t *)(data + i*n1), GGML_FP32_TO_BF16(value));
                 }
@@ -16155,9 +16159,6 @@ static void ggml_compute_forward_sum_f32(
     }
 
     assert(ggml_is_scalar(dst));
-
-
-    assert(ggml_is_scalar(dst));
     assert(src0->nb[0] == sizeof(float));
 
     GGML_TENSOR_LOCALS(int64_t, ne0, src0, ne)
@@ -19908,6 +19909,9 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         int chunk_id = own_ith;
+        // no chunk for this thread: an empty share (ith == nth) of chunk 0 only checks that IQK takes these experts
+        const bool idle = chunk_id >= total_chunks;
+        if (idle) chunk_id = 0;
         while (chunk_id < total_chunks) {
             // Map global chunk_id to (expert_index, local_chunk_index)
             int acc = 0, cur_a = -1, local_chunk = 0;
@@ -19927,12 +19931,13 @@ static void ggml_compute_forward_mul_mat_id(
                         src0->type, src0_cur, nb01,
                         vec_dot_type, (const char *)wdata_mm, row_size_mm,
                         (float *)dst->data + e_r0, nb1, nb2,
-                        matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) {
+                        matrix_rows + cur_a*ne12, idle ? 1 : local_chunk, idle ? 1 : chunks_per_expert)) {
                 ggml_numa_no_fallback(dst, "IQK rejected expert chunking");
                 // the other node's workers may already have returned: node-owned work cannot resume generically
                 if (own_x) GGML_ABORT("fatal error");
                 goto IQK_MulMat_Not_Available0;
             }
+            if (idle) break;
 
             chunk_id = atomic_fetch_add(counter, 1);
         }
@@ -19976,34 +19981,6 @@ IQK_MulMat_Not_Available0:;
 IQK_MulMat_Not_Available:;
 #endif
         ggml_numa_no_fallback(dst, "no IQK expert kernel for these input types or shape");
-
-        if (((ggml_n_dims(src0) - 1) == 2) && gemv) {
-            int64_t src0_cur_start = (ith * ne01) / nth;
-            int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
-            src0_cur_start = (src0_cur_start % matmul_num_cols) ? src0_cur_start + matmul_num_cols - (src0_cur_start % matmul_num_cols): src0_cur_start;
-            src0_cur_end   = (src0_cur_end % matmul_num_cols) ? src0_cur_end + matmul_num_cols - (src0_cur_end % matmul_num_cols): src0_cur_end;
-            if (src0_cur_start >= src0_cur_end) return;
-
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
-                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
-                const int id       = row_mapping.i1; // selected expert index
-
-                const int64_t  i11 = id % ne11;
-                const int64_t  i12 = row_mapping.i2; // row index in src1
-
-                const int64_t  i1 = id;  // selected expert index
-                const int64_t  i2 = i12; // row
-
-                const char * src1_col = (const char *) wdata +
-                    (src1_cont || src1->type != vec_dot_type
-                    ? (i11        + i12 * ne11) * row_size
-                    : (i11 * nb11 + i12 * nb12));
-
-                gemv(ne00, (float *)((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
-                     (const char *) src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
-            }
-            continue;
-        }
 
         if (((ggml_n_dims(src0) - 1) == 2) && gemv) {
             int64_t src0_cur_start = (ith * ne01) / nth;
@@ -23636,7 +23613,7 @@ static void ggml_compute_forward_im2col_f32(
     int ofs0 = is_2D ? nb13 : nb12;
     int ofs1 = is_2D ? nb12 : nb11;
 
-    GGML_ASSERT(nb00 == (src0->type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float)));
+    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
     GGML_ASSERT(nb10 == sizeof(float));
 
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
