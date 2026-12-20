@@ -985,6 +985,25 @@ int llama_context::max_nodes(int n_tokens, int n_kv) const {
     if (model.arch == LLM_ARCH_INKLING2_LOOP && cparams.n_seq_max > 1) {
         max_nodes += 8 * model.hparams.n_layer * (cparams.n_seq_max - 1);
     }
+    if (llm_arch_is_hybrid(model.arch) && cparams.n_seq_max > 1) {
+        // A ubatch whose tokens all belong to different sequences (the decode step of several
+        // sequences) builds one complete recurrent-layer sub-graph per token (delta-net, KDA,
+        // short conv), about 60 tensors each (counted on qwen35's delta-net). Neither term of
+        // llama_model::max_nodes() grows with that, so with 10 or more such tokens the graph
+        // meta pool runs out.
+        int n_recurrent = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer; ++il) {
+            if (model.hparams.is_recurrent(il)) {
+                ++n_recurrent;
+            }
+        }
+        int n_split = 1;
+        if (model.split_mode == LLAMA_SPLIT_MODE_GRAPH && !model.devices.empty()) {
+            n_split = (int) model.devices.size();
+        }
+        const int n_mixed = (int) std::min<uint32_t>(cparams.n_seq_max, cparams.n_ubatch);
+        max_nodes += 80 * n_mixed * n_recurrent * n_split;
+    }
     max_nodes += llama_openpangu_chunked_graph_nodes(model, cparams, n_tokens, n_kv);
     if (model.arch == LLM_ARCH_MINIMAX_M3 && !kv_self.kr_l.empty()) {
         // build_minimaxm3 scores each MINIMAXM3_MSA_SCORE_CHUNK query rows separately, 16 nodes per chunk and layer
@@ -8842,14 +8861,21 @@ static int llama_decode_internal(
                 }
 
                 if (!all_same && !all_unique && run_len < n_tokens) {
-                    n_tokens = model.arch == LLM_ARCH_QWEN4EXP ? run_len : 1;
-                    if (n_tokens == 1) {
-                        // alternating singleton sequences, nothing to group
+                    if (run_len == 1) {
+                        // the chunk starts with tokens of distinct sequences: cut it at the
+                        // first repeated one instead of at every token
+                        std::unordered_set<llama_seq_id> run_ids;
+                        run_ids.reserve(n_tokens);
+                        run_ids.insert(run_seq_id);
+                        while (run_len < n_tokens && run_ids.insert(batch_all.seq_id[cur_token + run_len][0]).second) {
+                            ++run_len;
+                        }
                         if (!warned_hybrid_mixed_repeat) {
-                            LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
+                            LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; splitting it at sequence runs\n", __func__);
                             warned_hybrid_mixed_repeat = true;
                         }
                     }
+                    n_tokens = run_len;
                 }
             }
         }
