@@ -101,13 +101,15 @@ jobs:
         with:
           key: macOS-latest-cmake-x64-${{ matrix.instr }}
           evict-old-files: 1d
+          # Homebrew has no bottles for macOS Intel: its ccache builds llvm and rust from source (over 5 h)
+          install: binary
 
       - name: Dependencies
         id: depends
         continue-on-error: true
         run: |
           brew update
-          brew install curl libomp
+          brew install libomp # curl is not linked (LLAMA_CURL is off) and would be built from source
 
       - name: Build
         id: cmake_build
@@ -589,6 +591,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install unzip
+        continue-on-error: true
+        run: |
+          # ccache-action unpacks the Windows ccache zip with unzip, which Git Bash no longer ships
+          choco install unzip -y --no-progress
+
       - name: ccache
         continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
@@ -861,6 +869,12 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Install unzip
+        continue-on-error: true
+        run: |
+          # ccache-action unpacks the Windows ccache zip with unzip, which Git Bash no longer ships
+          choco install unzip -y --no-progress
 
       - name: ccache
         continue-on-error: true # without ccache the build still runs, only slower
@@ -1172,6 +1186,12 @@ jobs:
       - name: Clone
         id: checkout
         uses: actions/checkout@v6
+
+      - name: Install unzip
+        continue-on-error: true
+        run: |
+          # ccache-action unpacks the Windows ccache zip with unzip, which Git Bash no longer ships
+          choco install unzip -y --no-progress
 
       - name: Install ccache
         id: ccache
@@ -1573,6 +1593,12 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Install unzip
+        continue-on-error: true
+        run: |
+          # ccache-action unpacks the Windows ccache zip with unzip, which Git Bash no longer ships
+          choco install unzip -y --no-progress
 
       - name: ccache
         id: ccache
