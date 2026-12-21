@@ -491,7 +491,7 @@ jobs:
             -DGGML_MAX_CONTEXTS=2048 \
             -DGGML_CUDA_USE_GRAPHS=ON \
             ${{ env.CMAKE_ARGS }}
-          # CUDA 12.8 needs about 14 GB for each 64-column flash-attention instance: build them one at a time
+          # CUDA 12.8 needs up to 14 GB for each of the largest flash-attention instances: one at a time
           python3 .github/scripts/fattn-ninja-pool.py build || echo "::warning::fattn-ninja-pool.py failed"
           # one line of memory use a minute, to see how close the build comes to the runner's limit
           ( while sleep 60; do echo "[mem] $(free -m | awk '/^Mem:/ {printf "used %s MiB, available %s MiB", $3, $7} /^Swap:/ {printf ", swap %s of %s MiB", $3, $2}')"; done ) &
@@ -1314,7 +1314,7 @@ jobs:
             -DGGML_CUDA_USE_GRAPHS=ON ^
             ${{ env.CMAKE_ARGS }}
 
-          rem CUDA 12.8 needs about 14 GB for each 64-column flash-attention instance: build them one at a time
+          rem CUDA 12.8 needs up to 14 GB for each of the largest flash-attention instances: one at a time
           python .github\scripts\fattn-ninja-pool.py build
 
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
@@ -1785,7 +1785,7 @@ jobs:
             -DCMAKE_CUDA_STANDARD=17 ^
             ${{ env.CMAKE_ARGS }}
 
-          rem CUDA 12.8 needs about 14 GB for each 64-column flash-attention instance: build them one at a time
+          rem CUDA 12.8 needs up to 14 GB for each of the largest flash-attention instances: one at a time
           python .github\scripts\fattn-ninja-pool.py build
 
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
