@@ -415,28 +415,37 @@ jobs:
           max-size: 5G # a whole CUDA build; the default 500M evicts most of an unfinished one
 
       - name: Resume the compiler cache of the previous attempt
-        if: github.run_attempt != '1'
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          # A build cut by its time limit uploads its compiler cache as an artifact of this run;
-          # a re-run of the job takes it back, so each attempt carries on where the last one stopped.
-          for ((n = GITHUB_RUN_ATTEMPT - 1; n >= 1; n--)); do
+          # A build cut by its time limit uploads its compiler cache as an artifact of its run (kept 3 days).
+          # A re-run of the job takes back the newest one of this run, so each attempt carries on where the
+          # last one stopped. The first attempt of a new run takes the newest one an earlier Release run on
+          # this branch left: the Actions cache is too small to keep a compiler cache for every CUDA job.
+          restore() { # restore RUN ARTIFACT
             rm -rf .ccache-resume
-            if gh run download "$RUN_ID" -R "$REPO" -n "$RESUME_NAME-a$n" -D .ccache-resume; then
-              mkdir -p .ccache
-              tar -xf .ccache-resume/ccache.tar -C .ccache
-              rm -rf .ccache-resume
-              echo "Compiler cache of attempt $n restored"
-              ccache -s || true
-              exit 0
-            fi
+            gh run download "$1" -R "$REPO" -n "$2" -D .ccache-resume || return 1
+            mkdir -p .ccache
+            tar -xf .ccache-resume/ccache.tar -C .ccache
+            rm -rf .ccache-resume
+            echo "Compiler cache $2 of run $1 restored"
+            ccache -s || true
+          }
+          for ((n = GITHUB_RUN_ATTEMPT - 1; n >= 1; n--)); do
+            restore "$RUN_ID" "$RESUME_NAME-a$n" && exit 0
           done
-          echo "No compiler cache from an earlier attempt of this run"
+          for run in $(gh run list -R "$REPO" --workflow release.yml --branch "$BRANCH" --limit 10 --json databaseId --jq '.[].databaseId'); do
+            [ "$run" = "$RUN_ID" ] && continue
+            name=$(gh api "repos/$REPO/actions/runs/$run/artifacts?per_page=100" \
+              --jq "[.artifacts[] | select(.expired | not) | select(.name | startswith(\"$RESUME_NAME-a\"))] | sort_by(.created_at) | last | .name // empty") || continue
+            [ -n "$name" ] && restore "$run" "$name" && exit 0
+          done
+          echo "No compiler cache from an earlier attempt or an earlier run"
 
       - name: Dependencies
         id: depends
@@ -1216,28 +1225,37 @@ jobs:
           evict-old-files: 1d
 
       - name: Resume the compiler cache of the previous attempt
-        if: github.run_attempt != '1'
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          # A build cut by its time limit uploads its compiler cache as an artifact of this run;
-          # a re-run of the job takes it back, so each attempt carries on where the last one stopped.
-          for ((n = GITHUB_RUN_ATTEMPT - 1; n >= 1; n--)); do
+          # A build cut by its time limit uploads its compiler cache as an artifact of its run (kept 3 days).
+          # A re-run of the job takes back the newest one of this run, so each attempt carries on where the
+          # last one stopped. The first attempt of a new run takes the newest one an earlier Release run on
+          # this branch left: the Actions cache is too small to keep a compiler cache for every CUDA job.
+          restore() { # restore RUN ARTIFACT
             rm -rf .ccache-resume
-            if gh run download "$RUN_ID" -R "$REPO" -n "$RESUME_NAME-a$n" -D .ccache-resume; then
-              mkdir -p .ccache
-              tar -xf .ccache-resume/ccache.tar -C .ccache
-              rm -rf .ccache-resume
-              echo "Compiler cache of attempt $n restored"
-              ccache -s || true
-              exit 0
-            fi
+            gh run download "$1" -R "$REPO" -n "$2" -D .ccache-resume || return 1
+            mkdir -p .ccache
+            tar -xf .ccache-resume/ccache.tar -C .ccache
+            rm -rf .ccache-resume
+            echo "Compiler cache $2 of run $1 restored"
+            ccache -s || true
+          }
+          for ((n = GITHUB_RUN_ATTEMPT - 1; n >= 1; n--)); do
+            restore "$RUN_ID" "$RESUME_NAME-a$n" && exit 0
           done
-          echo "No compiler cache from an earlier attempt of this run"
+          for run in $(gh run list -R "$REPO" --workflow release.yml --branch "$BRANCH" --limit 10 --json databaseId --jq '.[].databaseId'); do
+            [ "$run" = "$RUN_ID" ] && continue
+            name=$(gh api "repos/$REPO/actions/runs/$run/artifacts?per_page=100" \
+              --jq "[.artifacts[] | select(.expired | not) | select(.name | startswith(\"$RESUME_NAME-a\"))] | sort_by(.created_at) | last | .name // empty") || continue
+            [ -n "$name" ] && restore "$run" "$name" && exit 0
+          done
+          echo "No compiler cache from an earlier attempt or an earlier run"
 
       - name: Install CUDA Toolkit
         uses: ./.github/actions/windows-setup-cuda
@@ -1626,28 +1644,37 @@ jobs:
           evict-old-files: 1d
 
       - name: Resume the compiler cache of the previous attempt
-        if: github.run_attempt != '1'
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          # A build cut by its time limit uploads its compiler cache as an artifact of this run;
-          # a re-run of the job takes it back, so each attempt carries on where the last one stopped.
-          for ((n = GITHUB_RUN_ATTEMPT - 1; n >= 1; n--)); do
+          # A build cut by its time limit uploads its compiler cache as an artifact of its run (kept 3 days).
+          # A re-run of the job takes back the newest one of this run, so each attempt carries on where the
+          # last one stopped. The first attempt of a new run takes the newest one an earlier Release run on
+          # this branch left: the Actions cache is too small to keep a compiler cache for every CUDA job.
+          restore() { # restore RUN ARTIFACT
             rm -rf .ccache-resume
-            if gh run download "$RUN_ID" -R "$REPO" -n "$RESUME_NAME-a$n" -D .ccache-resume; then
-              mkdir -p .ccache
-              tar -xf .ccache-resume/ccache.tar -C .ccache
-              rm -rf .ccache-resume
-              echo "Compiler cache of attempt $n restored"
-              ccache -s || true
-              exit 0
-            fi
+            gh run download "$1" -R "$REPO" -n "$2" -D .ccache-resume || return 1
+            mkdir -p .ccache
+            tar -xf .ccache-resume/ccache.tar -C .ccache
+            rm -rf .ccache-resume
+            echo "Compiler cache $2 of run $1 restored"
+            ccache -s || true
+          }
+          for ((n = GITHUB_RUN_ATTEMPT - 1; n >= 1; n--)); do
+            restore "$RUN_ID" "$RESUME_NAME-a$n" && exit 0
           done
-          echo "No compiler cache from an earlier attempt of this run"
+          for run in $(gh run list -R "$REPO" --workflow release.yml --branch "$BRANCH" --limit 10 --json databaseId --jq '.[].databaseId'); do
+            [ "$run" = "$RUN_ID" ] && continue
+            name=$(gh api "repos/$REPO/actions/runs/$run/artifacts?per_page=100" \
+              --jq "[.artifacts[] | select(.expired | not) | select(.name | startswith(\"$RESUME_NAME-a\"))] | sort_by(.created_at) | last | .name // empty") || continue
+            [ -n "$name" ] && restore "$run" "$name" && exit 0
+          done
+          echo "No compiler cache from an earlier attempt or an earlier run"
 
       - name: Install CUDA Toolkit
         uses: ./.github/actions/windows-setup-cuda
