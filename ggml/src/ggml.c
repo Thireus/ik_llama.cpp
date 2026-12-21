@@ -4423,6 +4423,46 @@ static void ggml_vec_cpy_softcap_f32(const int n, const float * x, float * y, fl
     }
 }
 
+static void ggml_vec_softcap_relu_f32(const int n, const float * x, float * y, float s_before, float s_after) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    __m512 vs_before = _mm512_set1_ps(2.f*s_before);
+    __m512 vs_after  = _mm512_set1_ps(s_after);
+    __m512 vs_zero   = _mm512_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        __m512 sc = ggml_v_softcap(_mm512_loadu_ps(x + i), vs_before, vs_after);
+        __m512 sc_relu = _mm512_max_ps(sc, vs_zero);
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vs_zero   = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        __m256 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
+        __m256 sc_relu = _mm256_max_ps(sc, vs_zero);
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__SSE2__)
+    for (; i + 3 < n; i += 4) {
+        __m128 sc = ggml_v_softcap(_mm256_loadu_ps(x + i), s_before, s_after);
+        __m128 sc_relu = _mm128_max_ps(sc, vs_zero);
+        _mm128_storeu_ps(y + i, _mm128_mul_ps(sc_relu, sc_relu));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    float32x4_t vs_before = vdupq_n_f32(s_before);
+    float32x4_t vs_after  = vdupq_n_f32(s_after);
+    float32x4_t vs_zero   = vdupq_n_f32(0.0f);
+    for (; i + 3 < n; i += 4) {
+        float32x4_t sc = ggml_v_softcap(vld1q_f32(x + i), vs_before, vs_after);
+        float32x4_t sc_relu = vmaxq_f32(vs_zero, sc);
+        vst1q_f32(y + i, vmulq_f32(sc_relu, sc_relu));
+    }
+#endif
+    for (; i < n; ++i) {
+        float sc = s_after*tanhf(x[i]*s_before);
+        y[i] = sc > 0 ? sc*sc : 0.0f;
+    }
+}
+
 static void ggml_vec_softcap_f32(const int n, float * x, float s_before, float s_after) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -21014,6 +21054,43 @@ static void ggml_compute_forward_softcap(
     }
 }
 
+static void ggml_compute_forward_softcap_relu_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src  = src0->src[0];
+
+    GGML_ASSERT(dst->src[0] == dst->src[1]);
+    GGML_ASSERT(ggml_is_contiguous(src));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(ggml_are_same_shape(src, dst));
+    GGML_ASSERT(src->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->op == GGML_OP_FUSED_MUL_UNARY);
+    GGML_ASSERT(src0->op == GGML_OP_SOFTCAP);
+    GGML_ASSERT((enum ggml_unary_op)dst->op_params[0] == GGML_UNARY_OP_RELU);
+
+    // scale factor
+    float val[2];
+    memcpy(val, src0->op_params, sizeof(val));
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int k_block_size = 1024;
+    int64_t nelem = ggml_nelements(dst);
+    int64_t nblocks = (nelem + k_block_size - 1)/k_block_size;
+
+    for (int64_t ib = ith; ib < nblocks; ib += nth) {
+        int64_t first = ib*k_block_size;
+        int64_t last  = MIN(nelem, first + k_block_size);
+        const float * x = (const float *)src->data + first;
+        float * y = (float *)dst->data + first;
+        ggml_vec_softcap_relu_f32(last - first, x, y, val[0], val[1]);
+    }
+}
+
 static void ggml_compute_forward_softcap_max_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -26792,6 +26869,130 @@ static void ggml_compute_forward_delta_product(
     const int first = params->ith*per_thread;
     const int last = MIN(first + per_thread, total_heads);
 
+#if defined __AVX512F__
+    if (S_v == 64) {
+        __m512 vy[4], vr[4];
+        for (int i = first; i < last; ++i) {
+            const int b = i / n_heads;
+            const int h = i % n_heads;
+            const size_t offset = (size_t) i*head_size;
+            float * s = final_state + offset;
+            const float * src = (const float *) state->data + offset;
+            const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+
+            for (int t = 0; t < n_tokens; ++t) {
+                float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+                const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+                const float * kt = ggml_delta_product_row(k, t, h, b);
+                const __m512 mul = _mm512_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
+                for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    const float * in = src + (size_t) col*S_v;
+                    const __m512 vkt = _mm512_set1_ps(kt[col]);
+                    for (int l = 0; l < 4; ++l) {
+                        const __m512 vs = _mm512_mul_ps(mul, _mm512_loadu_ps(in + 16*l));
+                        _mm512_storeu_ps(sc + 16*l, vs);
+                        vy[l] = _mm512_fmadd_ps(vkt, vs, vy[l]);
+                    }
+                }
+                src = s;
+
+                for (int j = 0; j < n_upd; ++j) {
+                    const int hj = j*n_heads + h;
+                    const float * vt = ggml_delta_product_row(v, t, hj, b);
+                    const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                                                      : ggml_delta_product_row(q, t, h, b);
+                    const __m512 vg = _mm512_set1_ps(gate);
+                    for (int l = 0; l < 4; ++l) vr[l] = _mm512_mul_ps(vg, _mm512_sub_ps(_mm512_loadu_ps(vt + 16*l), vy[l]));
+                    for (int l = 0; l < 4; ++l) vy[l] = _mm512_setzero_ps();
+                    for (int col = 0; col < S_k; ++col) {
+                        const __m512 vkt = _mm512_set1_ps(kt[col]);
+                        const __m512 vne = _mm512_set1_ps(next[col]);
+                        float * sc = s + (size_t) col*S_v;
+                        for (int l = 0; l < 4; ++l) {
+                            const __m512 vs = _mm512_fmadd_ps(vkt, vr[l], _mm512_loadu_ps(sc + 16*l));
+                            _mm512_storeu_ps(sc + 16*l, vs);
+                            vy[l] = _mm512_fmadd_ps(vs, vne, vy[l]);
+                        }
+                    }
+                    kt = next;
+                }
+                const __m512 vscale = _mm512_set1_ps(scale);
+                for (int l = 0; l < 4; ++l) _mm512_storeu_ps(y_out + 16*l, _mm512_mul_ps(vscale, vy[l]));
+
+                if (saved_steps && t + 1 < n_tokens) {
+                    memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#elif defined __AVX2__
+    if (S_v == 64) {
+        __m256 vy[8], vr[8];
+        for (int i = first; i < last; ++i) {
+            const int b = i / n_heads;
+            const int h = i % n_heads;
+            const size_t offset = (size_t) i*head_size;
+            float * s = final_state + offset;
+            const float * src = (const float *) state->data + offset;
+            const float mask = dst->src[7] ? ((const float *) dst->src[7]->data)[b] : 1.0f;
+
+            for (int t = 0; t < n_tokens; ++t) {
+                float * y_out = output + (((size_t) b*n_tokens + t)*n_heads + h)*S_v;
+                const float decay = expf(ggml_get_f32_nd(g, t, 0, h, b));
+                const float * kt = ggml_delta_product_row(k, t, h, b);
+                __m256 mul = _mm256_set1_ps(t == 0 && dst->src[7] ? mask*decay : decay);
+                for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
+                for (int col = 0; col < S_k; ++col) {
+                    float * sc = s + (size_t) col*S_v;
+                    const float * in = src + (size_t) col*S_v;
+                    __m256 vkt = _mm256_set1_ps(kt[col]);
+                    for (int l = 0; l < 8; ++l) {
+                        __m256 vs = _mm256_loadu_ps(in + 8*l);
+                        vs = _mm256_mul_ps(mul, vs);
+                        _mm256_storeu_ps(sc + 8*l, vs);
+                        vy[l] = _mm256_fmadd_ps(vkt, vs, vy[l]);
+                    }
+                }
+                src = s;
+
+                for (int j = 0; j < n_upd; ++j) {
+                    const int hj = j*n_heads + h;
+                    const float * vt = ggml_delta_product_row(v, t, hj, b);
+                    const float gate = 1.0f / (1.0f + expf(-ggml_get_f32_nd(beta, h, j, t, b)));
+                    const float * next = j + 1 < n_upd ? ggml_delta_product_row(k, t, hj + n_heads, b)
+                        : ggml_delta_product_row(q, t, h, b);
+                    __m256 vg = _mm256_set1_ps(gate);
+                    for (int l = 0; l < 8; ++l) vr[l] = _mm256_mul_ps(vg, _mm256_sub_ps(_mm256_loadu_ps(vt + 8*l), vy[l]));
+                    for (int l = 0; l < 8; ++l) vy[l] = _mm256_setzero_ps();
+                    for (int col = 0; col < S_k; ++col) {
+                        __m256 vkt = _mm256_set1_ps(kt[col]);
+                        __m256 vne = _mm256_set1_ps(next[col]);
+                        float * sc = s + (size_t) col*S_v;
+                        for (int l = 0; l < 8; ++l) {
+                            __m256 vs = _mm256_loadu_ps(sc + 8*l);
+                            vs = _mm256_fmadd_ps(vkt, vr[l], vs);
+                            _mm256_storeu_ps(sc + 8*l, vs);
+                            vy[l] = _mm256_fmadd_ps(vs,vne, vy[l]);
+                        }
+                    }
+                    kt = next;
+                }
+                __m256 vs = _mm256_set1_ps(scale);
+                for (int l = 0; l < 8; ++l) _mm256_storeu_ps(y_out + 8*l, _mm256_mul_ps(vs, vy[l]));
+
+                if (saved_steps && t + 1 < n_tokens) {
+                    memcpy(saved_steps + t*state_size + offset, s, head_size*sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     for (int i = first; i < last; ++i) {
         const int b = i / n_heads;
         const int h = i % n_heads;
@@ -29388,7 +29589,15 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_SOFTCAP:
             {
-                ggml_compute_forward_softcap(params, tensor);
+                if (fusion && i + 1 < cgraph->n_nodes &&
+                    cgraph->nodes[i+1]->op == GGML_OP_FUSED_MUL_UNARY &&
+                    cgraph->nodes[i+1]->src[0] == tensor &&
+                    cgraph->nodes[i+1]->src[1] == tensor) {
+                    ggml_compute_forward_softcap_relu_f32(params, cgraph->nodes[i+1]);
+                    ++i;
+                } else {
+                    ggml_compute_forward_softcap(params, tensor);
+                }
             } break;
         case GGML_OP_SOFT_CAP_MAX:
             {
