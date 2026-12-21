@@ -444,7 +444,7 @@ jobs:
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.0-1_all.deb
           sudo dpkg -i cuda-keyring_1.0-1_all.deb
           sudo apt-get update -y
-          sudo apt-get install -y cuda-toolkit-${{ matrix.cuda }} build-essential libcurl4-openssl-dev
+          sudo apt-get install -y cuda-toolkit-${{ matrix.cuda }} build-essential libcurl4-openssl-dev ninja-build
       - name: Add swap
         continue-on-error: true
         run: |
@@ -462,7 +462,7 @@ jobs:
         run: |
           export PATH=/usr/local/cuda-${{ matrix.cuda }}/bin:$PATH
           export LD_LIBRARY_PATH=/usr/local/cuda-${{ matrix.cuda }}/lib64:$LD_LIBRARY_PATH
-          cmake -B build \
+          cmake -B build -G Ninja \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DGGML_NATIVE=OFF \
@@ -482,6 +482,8 @@ jobs:
             -DGGML_MAX_CONTEXTS=2048 \
             -DGGML_CUDA_USE_GRAPHS=ON \
             ${{ env.CMAKE_ARGS }}
+          # CUDA 12.8 needs about 14 GB for each 64-column flash-attention instance: build them one at a time
+          python3 .github/scripts/fattn-ninja-pool.py build || echo "::warning::fattn-ninja-pool.py failed"
           # one line of memory use a minute, to see how close the build comes to the runner's limit
           ( while sleep 60; do echo "[mem] $(free -m | awk '/^Mem:/ {printf "used %s MiB, available %s MiB", $3, $7} /^Swap:/ {printf ", swap %s of %s MiB", $3, $2}')"; done ) &
           mem_log=$!
@@ -1294,6 +1296,9 @@ jobs:
             -DGGML_CUDA_USE_GRAPHS=ON ^
             ${{ env.CMAKE_ARGS }}
 
+          rem CUDA 12.8 needs about 14 GB for each 64-column flash-attention instance: build them one at a time
+          python .github\scripts\fattn-ninja-pool.py build
+
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
 
@@ -1752,6 +1757,9 @@ jobs:
             -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" ^
             -DCMAKE_CUDA_STANDARD=17 ^
             ${{ env.CMAKE_ARGS }}
+
+          rem CUDA 12.8 needs about 14 GB for each 64-column flash-attention instance: build them one at a time
+          python .github\scripts\fattn-ninja-pool.py build
 
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS%
