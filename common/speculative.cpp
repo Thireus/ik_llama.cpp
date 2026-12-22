@@ -3,6 +3,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "llama.h"
+#include "llama-spec-features-dflash.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -17,6 +18,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <sstream>
 #include <unordered_map>
 
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
@@ -56,11 +58,11 @@ const std::map<std::string, enum common_speculative_type> common_speculative_typ
     {"suffix",        COMMON_SPECULATIVE_TYPE_SUFFIX}
 };
 
+const llama_ckpt_data spec_ckpt = { LLAMA_CHECKPOINT_SPEC, 0, 0 };
+
 bool common_speculative_needs_checkpoint(const llama_model * model) {
     return model != nullptr &&
-        (llama_model_has_recurrent(model) ||
-         llama_model_is_openpangu(model) ||
-         llama_model_is_deepseek4(model));
+        llama_model_has_recurrent(model);
 }
 
 void common_speculative_checkpoint::clear() {
@@ -68,11 +70,6 @@ void common_speculative_checkpoint::clear() {
     mode = LLAMA_SPEC_CKPT_NONE;
     n_past = 0;
     sampled = LLAMA_TOKEN_NULL;
-
-    if (sampler != nullptr) {
-        common_sampler_free(sampler);
-        sampler = nullptr;
-    }
 }
 
 struct common_speculative_config {
@@ -99,18 +96,18 @@ static bool common_speculative_are_compatible(
     LOG_DBG("%s: vocab_type dft: %d\n", __func__, vocab_type_dft);
 
     if (vocab_type_tgt != vocab_type_dft) {
-        LOG_DBG("%s: draft model vocab type must match target model to use speculation but ", __func__);
-        LOG_DBG("vocab_type_dft = %d while vocab_type_tgt = %d\n", vocab_type_dft, vocab_type_tgt);
+        LOG_WRN("%s: draft model vocab type must match target model to use speculation but ", __func__);
+        LOG_WRN("vocab_type_dft = %d while vocab_type_tgt = %d\n", vocab_type_dft, vocab_type_tgt);
         return false;
     }
 
-    if (
-        llama_vocab_get_add_bos(vocab_tgt) != llama_vocab_get_add_bos(vocab_dft) ||
+    if (!llama_model_is_gemma4_mtp_assistant(model_dft) &&
+        llama_model_mtp_package(model_dft) != LLAMA_MTP_PACKAGE_COMPANION &&
+       (llama_vocab_get_add_bos(vocab_tgt) != llama_vocab_get_add_bos(vocab_dft) ||
         llama_vocab_get_add_eos(vocab_tgt) != llama_vocab_get_add_eos(vocab_dft) ||
         llama_vocab_bos(vocab_tgt) != llama_vocab_bos(vocab_dft) ||
-        llama_vocab_eos(vocab_tgt) != llama_vocab_eos(vocab_dft)
-    ) {
-        LOG_DBG("%s: draft model special tokens must match target model to use speculation\n", __func__);
+        llama_vocab_eos(vocab_tgt) != llama_vocab_eos(vocab_dft))) {
+        LOG_WRN("%s: draft model special tokens must match target model to use speculation\n", __func__);
         return false;
     }
 
@@ -122,8 +119,8 @@ static bool common_speculative_are_compatible(
             : n_vocab_dft - n_vocab_tgt;
 
         if (vocab_diff > SPEC_VOCAB_MAX_SIZE_DIFFERENCE) {
-            LOG_DBG("%s: draft model vocab must closely match target model to use speculation but ", __func__);
-            LOG_DBG("target vocab size %d does not match draft vocab size %d - difference %d, max allowed %d\n",
+            LOG_WRN("%s: draft model vocab must closely match target model to use speculation but ", __func__);
+            LOG_WRN("target vocab size %d does not match draft vocab size %d - difference %d, max allowed %d\n",
                     n_vocab_tgt, llama_vocab_n_tokens(vocab_dft), vocab_diff, SPEC_VOCAB_MAX_SIZE_DIFFERENCE);
             return false;
         }
@@ -133,8 +130,8 @@ static bool common_speculative_are_compatible(
             const char * token_text_dft = llama_vocab_get_text(vocab_dft, i);
 
             if (std::strcmp(token_text_tgt, token_text_dft) != 0) {
-                LOG_DBG("%s: draft model vocab must match target model to use speculation but ", __func__);
-                LOG_DBG("token %d content differs - target '%s', draft '%s'\n", i,
+                LOG_WRN("%s: draft model vocab must match target model to use speculation but ", __func__);
+                LOG_WRN("token %d content differs - target '%s', draft '%s'\n", i,
                         common_token_to_piece(vocab_tgt, i).c_str(),
                         common_token_to_piece(vocab_dft, i).c_str());
                 return false;
@@ -146,7 +143,9 @@ static bool common_speculative_are_compatible(
 }
 
 static bool common_speculative_target_has_appended_mtp_contract(const llama_model * model) {
-    return llama_model_is_step35(model) || llama_model_is_deepseek4(model);
+    return llama_model_is_step35(model) || llama_model_is_deepseek4(model) ||
+           llama_model_is_qwen35_family(model) || llama_model_is_qwen4exp(model) ||
+           std::strcmp(llama_model_arch_string(model), "nemochonk") == 0;
 }
 
 static bool common_speculative_has_recognized_mtp_companion(
@@ -159,8 +158,13 @@ static bool common_speculative_has_recognized_mtp_companion(
         return llama_model_arch_string(target) != nullptr &&
                std::strcmp(llama_model_arch_string(target), "gemma4") == 0;
     }
-    return common_speculative_target_has_appended_mtp_contract(target) &&
-           llama_model_mtp_package(companion) == LLAMA_MTP_PACKAGE_COMPANION;
+    if (llama_model_mtp_package(companion) != LLAMA_MTP_PACKAGE_COMPANION) {
+        return false;
+    }
+    if (llama_model_is_qwen4exp(target) || llama_model_is_qwen4exp(companion)) {
+        return llama_model_is_qwen4exp(target) && llama_model_is_qwen4exp(companion);
+    }
+    return common_speculative_target_has_appended_mtp_contract(target);
 }
 
 // state of an implementation of speculative decoding
@@ -228,10 +232,7 @@ static int32_t common_speculative_feature_width(const common_speculative * spec)
 static void mtp_invalidate_cached_drafts(common_speculative_state_mtp & state);
 static bool common_speculative_checkpoint_save(
     common_speculative_checkpoint & ckpt,
-    llama_model * model,
     llama_context * ctx,
-    common_sampler * sampler_src,
-    const common_params_sampling & sparams,
     llama_seq_id seq_id,
     llama_pos n_past,
     llama_token sampled,
@@ -256,6 +257,7 @@ struct mtp_last_embd {
     std::vector<float> embd;
     float prob = 0.0f;
     int   last_id = -1;
+    int   logits_idx = -1;
 };
 
 struct common_speculative_state_mtp : public common_speculative_state {
@@ -279,6 +281,16 @@ struct common_speculative_state_mtp : public common_speculative_state {
     int n_embd = 0;
     std::unordered_map<llama_seq_id, std::vector<float>> target_hidden_by_seq;
     std::unordered_map<llama_seq_id, mtp_last_embd> draft_cache_by_seq;
+
+    void sample_pending(llama_seq_id seq_id = -1, bool need_prob = true) {
+        for (auto & [id, last] : draft_cache_by_seq) {
+            if (last.logits_idx >= 0) {
+                last.last_id = common_sampler_sample_speculative(nullptr, ctx_mtp, last.logits_idx,
+                        id != seq_id || need_prob ? &last.prob : nullptr);
+                last.logits_idx = -1;
+            }
+        }
+    }
 
     common_speculative_state_mtp(
             enum common_speculative_type type,
@@ -877,7 +889,6 @@ struct common_speculative_state_ngram_mod : public common_speculative_state {
 };
 
 struct common_speculative_state_ngram_cache : public common_speculative_state {
-    uint16_t n_draft;
     bool save_dynamic;
     bool save_static;
 
@@ -885,17 +896,15 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
     common_ngram_cache ngram_cache_dynamic;
     common_ngram_cache ngram_cache_static;
 
-    size_t cache_size = 0; // number of tokens in n-gram cache
+    llama_tokens context_tokens;
 
     common_speculative_state_ngram_cache(
             const enum common_speculative_type type,
             const std::string & path_static,
             const std::string & path_dynamic,
-            uint16_t            n_draft,
             bool                save_dynamic,
             bool                save_static)
         : common_speculative_state(type)
-        , n_draft(n_draft)
         , save_dynamic(save_dynamic)
         , save_static(save_static)
     {
@@ -920,6 +929,8 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
 
     void begin(const llama_tokens & prompt) override {
         GGML_UNUSED(prompt);
+        ngram_cache_context.clear();
+        context_tokens.clear();
     }
 
     void draft(
@@ -927,22 +938,6 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
             const llama_tokens & prompt_tgt,
             llama_token id_last,
             llama_tokens & result) override {
-        GGML_UNUSED(params);
-
-        if (cache_size < prompt_tgt.size() + 1) {
-            llama_tokens tokens_new;
-            tokens_new.reserve(prompt_tgt.size() + 1 - cache_size);
-            for (size_t j = cache_size; j < prompt_tgt.size(); ++j) {
-                tokens_new.push_back(prompt_tgt[j]);
-            }
-            tokens_new.push_back(id_last); // add the last token
-
-            // Update context ngram cache with new prompt_tgt:
-            common_ngram_cache_update(ngram_cache_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
-                    tokens_new, tokens_new.size(), false);
-            cache_size = prompt_tgt.size() + 1;
-        }
-
         llama_tokens inp;
         inp.reserve(prompt_tgt.size() + 1);
         for (size_t j = 0; j < prompt_tgt.size(); ++j) {
@@ -950,9 +945,24 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
         }
         inp.push_back(id_last);
 
+        // Keep the full sequence for cross-boundary n-grams, rebuild after shrink/shift/rewrite.
+        const bool extends_context = inp.size() >= context_tokens.size() &&
+            std::equal(context_tokens.begin(), context_tokens.end(), inp.begin());
+        if (!extends_context) {
+            ngram_cache_context.clear();
+            context_tokens.clear();
+        }
+
+        const size_t nnew = inp.size() - context_tokens.size();
+        if (nnew > 0) {
+            common_ngram_cache_update(ngram_cache_context, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+                    inp, static_cast<int>(nnew), false);
+            context_tokens = inp;
+        }
+
         result.push_back(id_last);
 
-        common_ngram_cache_draft(inp, result, n_draft, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
+        common_ngram_cache_draft(inp, result, params.n_max, LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                 ngram_cache_context,
                 ngram_cache_dynamic,
                 ngram_cache_static);
@@ -1098,6 +1108,8 @@ struct common_speculative {
     int last_n_drafted = 0;
     int64_t t_step_start_us = 0;
     bool last_step_target_only = false;
+    float draft_temperature = 0.0f;
+    uint32_t draft_seed = LLAMA_DEFAULT_SEED;
 };
 
 static bool common_speculative_stage_chain_matches(
@@ -1127,6 +1139,8 @@ static common_params_speculative common_speculative_get_runtime_params(
     result.n_min = stage.has_n_min_override() ? stage.n_min : params.n_min;
     result.p_min = stage.has_p_min_override() ? stage.p_min : params.p_min;
     result.mtp_heads = stage.has_mtp_heads_override() ? stage.mtp_heads : params.mtp_heads;
+    result.draft_temperature = params.draft_temperature;
+    result.draft_seed = params.draft_seed;
 
     if (config.type == COMMON_SPECULATIVE_TYPE_SUFFIX) {
         result.suffix_min_match_len = stage.has_suffix_min_match_len_override()
@@ -1169,6 +1183,8 @@ void common_speculative_prepare_request(common_speculative * spec, common_params
 
         const auto & runtime_stage = use_runtime_stage_overrides ? runtime_stages[i] : spec->configs[i].stage;
         common_params_speculative impl_params = common_speculative_get_runtime_params(spec->configs[i], params, runtime_stage);
+        impl_params.draft_temperature = spec->draft_temperature;
+        impl_params.draft_seed = spec->draft_seed;
         mtp_state->mtp_heads_active = std::max<int32_t>(0, impl_params.mtp_heads);
     }
 }
@@ -1185,13 +1201,11 @@ static common_ngram_map get_common_ngram_map(const common_speculative_config & c
 static common_speculative_state_ngram_cache create_state_ngram_cache(
         const std::string & path_static, const std::string & path_dynamic,
         const common_speculative_config & config) {
-    uint16_t n_draft = 8; // TODO get from config?
-
     // TODO bool param in common/common.h to set save_static/save_dynamic?
     bool save_static = false;
     bool save_dynamic = false;
 
-    common_speculative_state_ngram_cache state(config.type, path_static, path_dynamic, n_draft, save_static, save_dynamic);
+    common_speculative_state_ngram_cache state(config.type, path_static, path_dynamic, save_dynamic, save_static);
 
     return state;
 }
@@ -1239,6 +1253,14 @@ enum common_speculative_type common_speculative_type_from_name(const std::string
 bool common_speculative_is_compat(llama_context * ctx_tgt) {
     bool res = true;
 
+    const llama_model * model = llama_get_model(ctx_tgt);
+    if (model != nullptr) {
+        const std::string arch = llama_model_arch_string(model);
+        if (arch == "lfm2moe") {
+            LOG_WRN("%s: LFM2-MoE spec is lossless but the n-gram drafter accepts little here; usually not a win\n", __func__);
+        }
+    }
+
     llama_kv_cache_clear(ctx_tgt);
 
     // eval 2 tokens to check if the context is compatible
@@ -1267,6 +1289,15 @@ done:
     return res;
 }
 
+bool common_speculative_needs_all_target_hidden(const common_speculative * spec) {
+    const auto * mtp_state = common_speculative_get_mtp_state(spec);
+    // gemma4-assistant: stateless, only the last target hidden row is needed
+    if (mtp_state != nullptr && mtp_state->constant_draft_positions) {
+        return false;
+    }
+    return true;
+}
+
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(
@@ -1279,6 +1310,17 @@ common_speculative * common_speculative_init(
     }
 
     const auto stages = params.get_resolved_stages();
+    const llama_model * target_model = llama_get_model(ctx_tgt);
+    const bool is_dsv4_target = llama_model_is_deepseek4(target_model);
+    int32_t dsv4_dspark_query_capacity = 0;
+    for (const auto & stage : stages) {
+        if (stage.type != COMMON_SPECULATIVE_TYPE_DSPARK || !is_dsv4_target) {
+            continue;
+        }
+
+        const int32_t stage_n_max = params.with_stage_overrides(stage).n_max;
+        dsv4_dspark_query_capacity = std::max(dsv4_dspark_query_capacity, std::max(1, stage_n_max));
+    }
     if (params.model_dft && llama_model_is_gemma4_mtp_assistant(params.model_dft)) {
         const bool has_draft_stage = std::any_of(stages.begin(), stages.end(), [](const common_speculative_stage_params & stage) {
             return stage.type == COMMON_SPECULATIVE_TYPE_DRAFT;
@@ -1301,6 +1343,8 @@ common_speculative * common_speculative_init(
     });
 
     llama_context * ctx_dft = nullptr;
+    int32_t dflash_cross_ctx = 0;
+
     if (needs_draft_ctx) {
         if (!params.model_dft) {
             LOG_ERR("%s: draft speculative stage requires a loaded draft model\n", __func__);
@@ -1315,35 +1359,50 @@ common_speculative * common_speculative_init(
                 return nullptr;
             }
 
-            int32_t max_cross_ctx = 0;
-            for (const auto & stage : stages) {
-                if (!common_speculative_type_is_dflash_family(stage.type)) {
-                    continue;
-                }
-
-                max_cross_ctx = std::max(max_cross_ctx, params.with_stage_overrides(stage).dflash_cross_ctx);
-            }
-
             const int32_t block_size = llama_model_dflash_block_size(params.model_dft);
             if (block_size <= 0) {
                 LOG_ERR("%s: invalid DFlash draft block size\n", __func__);
                 return nullptr;
             }
 
-            const int64_t required_n_ctx = (int64_t) max_cross_ctx + (int64_t) block_size;
-            if (required_n_ctx > std::numeric_limits<int32_t>::max()) {
-                LOG_ERR("%s: invalid DFlash draft context size cross_ctx=%d block_size=%d required_n_ctx=%lld\n",
-                        __func__, max_cross_ctx, block_size, (long long) required_n_ctx);
+            const int32_t query_capacity = std::max(block_size, dsv4_dspark_query_capacity);
+            const int32_t target_ctx = std::max<int32_t>(1, llama_n_ctx(ctx_tgt));
+            const int32_t requested_draft_ctx = cparams_dft.n_ctx > 0
+                    ? (int32_t) cparams_dft.n_ctx : target_ctx;
+            const int32_t effective_draft_ctx = std::min(target_ctx, requested_draft_ctx);
+            if (requested_draft_ctx > target_ctx) {
+                LOG_INF("%s: DFlash draft context %d exceeds target context %d, clamping to target capacity\n",
+                        __func__, requested_draft_ctx, target_ctx);
+            }
+            const int32_t logical_cross_ctx = effective_draft_ctx - query_capacity;
+            if (logical_cross_ctx <= 0) {
+                LOG_ERR("%s: invalid DFlash draft context size draft=%d target=%d query_capacity=%d, draft context must exceed the query block\n",
+                        __func__, requested_draft_ctx, target_ctx, query_capacity);
                 return nullptr;
             }
 
-            cparams_dft.n_ctx = (uint32_t) required_n_ctx;
+            cparams_dft.n_ctx = (uint32_t) effective_draft_ctx;
+            cparams_dft.dflash_query_capacity = query_capacity;
+        }
+
+        if (!has_dflash_stage && !llama_model_share_qwen4exp_mtp_tensors(
+                    params.model_dft, llama_get_model(ctx_tgt))) {
+            LOG_ERR("%s: failed to share target IO tensors with the qwen4exp shared MTP companion\n", __func__);
+            return nullptr;
         }
 
         ctx_dft = llama_init_from_model(params.model_dft, cparams_dft);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s", "failed to create draft context\n");
             return nullptr;
+        }
+        if (has_dflash_stage) {
+            dflash_cross_ctx = llama_get_dflash_visible_cross_ctx(ctx_dft);
+            if (dflash_cross_ctx <= 0) {
+                LOG_ERR("%s: DFlash context did not expose a valid resolved physical cross-context\n", __func__);
+                llama_free(ctx_dft);
+                return nullptr;
+            }
         }
     }
 
@@ -1369,10 +1428,9 @@ common_speculative * common_speculative_init(
         configs.push_back(common_speculative_config(stage, stage_params));
     }
 
-    const llama_model * target_model = llama_get_model(ctx_tgt);
     if (!configs.empty() && common_speculative_needs_checkpoint(target_model)) {
         const int ckpt_tokens = std::max(1, params.get_max_stage_n_max() + 1);
-        const int actual_mode = llama_spec_ckpt_init(ctx_tgt, params.spec_ckpt_mode, ckpt_tokens);
+        const int actual_mode = llama_spec_ckpt_init(ctx_tgt, spec_ckpt, params.spec_ckpt_mode, ckpt_tokens);
         if (actual_mode == LLAMA_SPEC_CKPT_NONE) {
             LOG_ERR("%s: failed to prepare speculative checkpoint mode '%s' during speculative init (max_tokens=%d)\n",
                     __func__,
@@ -1385,7 +1443,7 @@ common_speculative * common_speculative_init(
             }
             return nullptr;
         }
-        llama_spec_ckpt_discard(ctx_tgt);
+        llama_spec_ckpt_discard(ctx_tgt, spec_ckpt);
         params.spec_ckpt_mode = actual_mode;
     }
 
@@ -1406,11 +1464,16 @@ common_speculative * common_speculative_init(
             }
             case COMMON_SPECULATIVE_TYPE_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DSPARK: {
+                const int32_t query_capacity = config.type == COMMON_SPECULATIVE_TYPE_DSPARK && is_dsv4_target
+                    ? std::max(1, dsv4_dspark_query_capacity)
+                    : 0;
                 auto state = std::make_unique<common_speculative_state_dflash>(
                     config.type,
                     ctx_tgt,
                     ctx_dft,
-                    config.params.dflash_cross_ctx);
+                    dflash_cross_ctx,
+                    query_capacity,
+                    config.params.n_max);
                 if (!state->ready) {
                     LOG_ERR("%s: failed to initialize %s speculative state\n", __func__,
                             common_speculative_type_to_str(config.type).c_str());
@@ -1543,6 +1606,37 @@ void common_speculative_begin(common_speculative * spec, const llama_tokens & pr
     }
 }
 
+void common_speculative_prepare_dflash_prefill(
+        common_speculative * spec,
+        const common_params_speculative & params,
+        int32_t n_draft_max) {
+    if (spec == nullptr || n_draft_max <= 0 || params.autotune ||
+            (spec->tuner != nullptr && spec->tuner->enabled) ||
+            spec->configs.size() != 1 ||
+            !common_speculative_type_is_dflash_family(spec->configs[0].type)) {
+        return;
+    }
+
+    const auto runtime_stages = params.get_resolved_stages();
+    if (runtime_stages.size() != 1 || spec->impls.size() != 1 ||
+            !common_speculative_stage_chain_matches(runtime_stages, spec->configs)) {
+        return;
+    }
+
+    const common_params_speculative impl_params =
+            common_speculative_get_runtime_params(spec->configs[0], params, runtime_stages[0]);
+    if (impl_params.n_max <= 0) {
+        return;
+    }
+
+    auto * dflash_state = dynamic_cast<common_speculative_state_dflash *>(spec->impls[0].get());
+    if (dflash_state == nullptr) {
+        return;
+    }
+
+    dflash_state->prepare_prefill();
+}
+
 llama_tokens common_speculative_draft(
         common_speculative * spec,
         common_params_speculative & params,
@@ -1569,6 +1663,8 @@ llama_tokens common_speculative_draft(
         auto & impl = spec->impls[i];
         const auto & runtime_stage = use_runtime_stage_overrides ? runtime_stages[i] : spec->configs[i].stage;
         common_params_speculative impl_params = common_speculative_get_runtime_params(spec->configs[i], params, runtime_stage);
+        impl_params.draft_temperature = spec->draft_temperature;
+        impl_params.draft_seed = spec->draft_seed;
         if (spec->tuner && spec->tuner->enabled && impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
             impl_params.n_max = params.n_max;
         }
@@ -1802,6 +1898,7 @@ static bool common_speculative_feature_view_from_hidden_rows(
     }
 
     const size_t n_rows = hidden_rows.size() / (size_t) width;
+    view.packed_data = hidden_rows.data();
     view.rows.reserve(n_rows);
     for (size_t i = 0; i < n_rows; ++i) {
         view.rows.push_back({
@@ -1894,8 +1991,14 @@ common_speculative_draft_result common_speculative_draft_ex(
         const llama_tokens & prompt_tgt,
         llama_token id_last,
         llama_pos draft_base_pos,
-        llama_seq_id draft_seq_id) {
+        llama_seq_id draft_seq_id,
+        const common_params_sampling * sampling) {
     common_speculative_draft_result result = {};
+
+    if (spec != nullptr) {
+        spec->draft_temperature = sampling != nullptr ? sampling->temp : 0.0f;
+        spec->draft_seed = sampling != nullptr ? sampling->seed : LLAMA_DEFAULT_SEED;
+    }
 
     if (common_speculative_has_type(spec, COMMON_SPECULATIVE_TYPE_MTP)) {
         if (!common_speculative_ensure_sequence_hidden(spec, ctx, draft_seq_id, draft_base_pos - 1)) {
@@ -1917,6 +2020,13 @@ common_speculative_draft_result common_speculative_draft_ex(
         : COMMON_SPECULATIVE_TYPE_NONE;
     result.target_only = spec != nullptr && spec->last_step_target_only;
 
+    if (spec != nullptr && spec->curr_impl != nullptr &&
+            spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
+        if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
+            result.proposal_dists = dflash_state->proposal_dists;
+        }
+    }
+
     return result;
 }
 
@@ -1937,6 +2047,66 @@ static bool common_speculative_has_target_features(const common_speculative * sp
     });
 }
 
+// parse --draft-params into draft model/context parameters
+static bool common_speculative_parse_params(const std::string & args, gpt_params & out, bool print_usage) {
+    auto [argc, argv] = parse_command_line("llama " + args);
+    const bool ok = gpt_params_parse(argc, argv, out);
+    if (!ok && print_usage) {
+        gpt_params_print_usage(argc, argv, out);
+    }
+    free_command_line(argc, argv);
+    return ok;
+}
+
+void common_speculative_reset_draft_offload_defaults(gpt_params & params) {
+    params.ncmoe = 0;
+    params.tensor_buft_overrides.clear();
+    params.offload_policy.clear();
+    params.moe_cache_size = 0;
+    params.ngram_file.clear();
+}
+
+// apply -td/--threads-draft to a draft params copy
+void common_speculative_apply_draft_threads(const common_params_speculative & spec, gpt_params & out) {
+    if (spec.n_threads > 0) {
+        out.n_threads = spec.n_threads;
+        if (spec.n_threads_batch <= 0) {
+            out.n_threads_batch = spec.n_threads; // follow -td
+        }
+    }
+    if (spec.n_threads_batch > 0) {
+        out.n_threads_batch = spec.n_threads_batch;
+    }
+}
+
+// store the draft affinity from parsed --draft-params
+static void common_speculative_apply_draft_affinity(const gpt_params & parsed, common_params_speculative & params) {
+    if (!parsed.cpu_affinity_configured) {
+        return;
+    }
+    // --cpu-affinity = hybrid E-cores
+    params.cpu_affinity = parsed.cpu_affinity_auto
+        ? cpu_affinity_resolve_draft({}, true)
+        : cpu_affinity_resolve_draft(parsed.cpu_affinity, false);
+    params.cpu_affinity_configured = true;
+    if (params.cpu_affinity.empty()) {
+        if (parsed.cpu_affinity_auto) {
+            LOG_WRN("%s: no efficiency cores available for the draft affinity\n", __func__);
+        }
+    } else {
+        std::string cpus;
+        for (size_t i = 0; i < params.cpu_affinity.size(); ++i) {
+            cpus += (i == 0 ? "" : ",") + std::to_string(params.cpu_affinity[i]);
+        }
+        LOG_INF("%s: draft CPU affinity: %s\n", __func__, cpus.c_str());
+    }
+    const int n_dft_threads = parsed.n_threads > 0 ? parsed.n_threads : (int) params.cpu_affinity.size();
+    if (!params.cpu_affinity.empty() && n_dft_threads > (int) params.cpu_affinity.size()) {
+        LOG_WRN("%s: draft uses %d threads on %zu pinned CPUs; consider -t %zu in --draft-params\n",
+                __func__, n_dft_threads, params.cpu_affinity.size(), params.cpu_affinity.size());
+    }
+}
+
 bool common_speculative_load_draft_model(
         common_params_speculative & params,
         const gpt_params         & params_base) {
@@ -1944,7 +2114,15 @@ bool common_speculative_load_draft_model(
         return true;
     }
 
+    // never inherit the target affinity flags into the draft copy
+    params.cpu_affinity.clear();
+    params.cpu_affinity_configured = false;
+
     gpt_params params_dft = params_base;
+    common_speculative_reset_draft_offload_defaults(params_dft);
+    params_dft.cpu_affinity.clear();
+    params_dft.cpu_affinity_auto = false;
+    params_dft.cpu_affinity_configured = false;
     if (params.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP)) {
         params_dft.has_mtp = true;
     }
@@ -1955,34 +2133,39 @@ bool common_speculative_load_draft_model(
     params_dft.cache_type_v     = params.cache_type_v.empty() ? params_base.cache_type_v : params.cache_type_v;
 
 
+    LOG_INF("%s: draft uses isolated CPU-MoE/tensor/offload defaults\n", __func__);
+
     if (!params.params.empty()) {
-        auto [argc, argv] = parse_command_line("llama-server " + params.params);
-        if (!gpt_params_parse(argc, argv, params_dft)) {
-            gpt_params_print_usage(argc, argv, params_dft);
-            free_command_line(argc, argv);
+        while (!params_dft.kv_overrides.empty() && params_dft.kv_overrides.back().key[0] == 0) {
+            params_dft.kv_overrides.pop_back();
+        }
+        while (!params_dft.tensor_buft_overrides.empty() && params_dft.tensor_buft_overrides.back().pattern == nullptr) {
+            params_dft.tensor_buft_overrides.pop_back();
+        }
+        while (params_dft.fit_margin_array.size() >= 2 &&
+                params_dft.fit_margin_array[params_dft.fit_margin_array.size()-2] == -1 &&
+                params_dft.fit_margin_array.back() == 0) {
+            params_dft.fit_margin_array.pop_back();
+            params_dft.fit_margin_array.pop_back();
+        }
+        if (!common_speculative_parse_params(params.params, params_dft, true)) {
             return false;
         }
-        free_command_line(argc, argv);
     }
-
-    // We likely don't want to inherit offload policy for MTP
-    if (params.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP)) {
-        params_dft.ncmoe = 0;
-        params_dft.tensor_buft_overrides.clear();
-        params_dft.offload_policy.clear();
-        LOG_INF("%s: MTP draft ignores target CPU-MoE/tensor placement overrides\n",
-                __func__);
-    }
+    common_speculative_apply_draft_threads(params, params_dft);
+    common_speculative_apply_draft_affinity(params_dft, params);
 
     LOG_INF("%s: loading draft model '%s'\n", __func__, params_dft.model.c_str());
 
-    if (params_dft.n_ctx == 0) {
+    if (params.has_dflash_family_stage() && params.n_ctx > 0) {
         params_dft.n_ctx = params.n_ctx;
     }
     if (params.has_dflash_family_stage() && params_dft.n_gpu_layers < 0) {
         params_dft.n_gpu_layers = params_base.n_gpu_layers;
     }
-    params_dft.n_ctx = params_dft.n_ctx == 0 ? params_base.n_ctx / params_base.n_parallel : params_dft.n_ctx;
+    if (params_dft.n_ctx == 0) {
+        params_dft.n_ctx = params.n_ctx > 0 ? params.n_ctx : params_base.n_ctx / params_base.n_parallel;
+    }
     params_dft.n_parallel = 1;
 
     params.mparams_dft.path = params_dft.model;
@@ -1996,6 +2179,17 @@ bool common_speculative_load_draft_model(
 
     params.model_dft = loaded_model;
     params.cparams_dft = common_context_params_to_llama(params_dft);
+    params.cparams_dft.moe_cache_size = 0;
+    params.cuda_params = params_dft.cuda_params;
+    params.offload_policy = params_dft.offload_policy;
+    params.cparams_dft.cuda_params    = params.cuda_params.empty()    ? nullptr : (void *) params.cuda_params.data();
+    params.cparams_dft.offload_policy = params.offload_policy.empty() ? nullptr : (void *) &params.offload_policy;
+    // draft affinity; inherits the target one when not requested
+    const std::vector<int32_t> & cpu_affinity_dft = params.cpu_affinity_configured
+        ? params.cpu_affinity
+        : params_base.cpu_affinity;
+    params.cparams_dft.cpu_affinity   = cpu_affinity_dft.empty() ? nullptr : cpu_affinity_dft.data();
+    params.cparams_dft.n_cpu_affinity = (int32_t) cpu_affinity_dft.size();
     return true;
 }
 
@@ -2036,7 +2230,19 @@ bool common_speculative_prepare_mtp_runtime(
     if (!has_external_mtp) {
         gpt_params params_mtp = params_base;
         params_mtp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+        common_speculative_apply_draft_threads(params, params_mtp);
         params.cparams_dft = common_context_params_to_llama(params_mtp);
+        params.cparams_dft.moe_cache_size = 0;
+        params.cuda_params = params_mtp.cuda_params;
+        params.offload_policy = params_mtp.offload_policy;
+        params.cparams_dft.cuda_params    = params.cuda_params.empty()    ? nullptr : (void *) params.cuda_params.data();
+        params.cparams_dft.offload_policy = params.offload_policy.empty() ? nullptr : (void *) &params.offload_policy;
+        // same draft affinity as the external draft path
+        const std::vector<int32_t> & cpu_affinity_dft = params.cpu_affinity_configured
+            ? params.cpu_affinity
+            : params_base.cpu_affinity;
+        params.cparams_dft.cpu_affinity   = cpu_affinity_dft.empty() ? nullptr : cpu_affinity_dft.data();
+        params.cparams_dft.n_cpu_affinity = (int32_t) cpu_affinity_dft.size();
     }
 
     params.cparams_dft.mtp         = true;
@@ -2076,10 +2282,26 @@ common_speculative_init_status common_speculative_try_init(
     return COMMON_SPECULATIVE_INIT_ERR_GENERIC;
 }
 
-void common_speculative_prepare_startup(
+bool common_speculative_prepare_startup(
         gpt_params & params_base,
         bool         allow_parallel_mtp) {
     auto & params = params_base.speculative;
+
+    // resolve draft affinity for embedded stages (external: on load)
+    params.cpu_affinity.clear();
+    params.cpu_affinity_configured = false;
+    if (!params.has_dft() && !params.params.empty()) {
+        gpt_params params_dft = params_base;
+        common_speculative_reset_draft_offload_defaults(params_dft);
+        params_dft.cpu_affinity.clear();
+        params_dft.cpu_affinity_auto = false;
+        params_dft.cpu_affinity_configured = false;
+        if (!common_speculative_parse_params(params.params, params_dft, false)) {
+            return false; // invalid --draft-params must abort startup
+        }
+        common_speculative_apply_draft_threads(params, params_dft);
+        common_speculative_apply_draft_affinity(params_dft, params);
+    }
 
     if (!allow_parallel_mtp && params_base.n_parallel > 1 && params.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP)) {
         LOG_WRN("%s: MTP is not supported with parallel slots yet, removing the MTP stage to avoid cross-slot corruption. n_parallel=%d, stage_chain=%s\n",
@@ -2092,6 +2314,8 @@ void common_speculative_prepare_startup(
     }
 
     params_base.has_mtp = params.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
+
+    return true;
 }
 
 bool common_speculative_finalize_startup(
@@ -2134,6 +2358,12 @@ bool common_speculative_finalize_startup(
                 return false;
             }
 
+            if ((std::strcmp(llama_model_arch_string(model), "nemochonk") == 0) !=
+                    (std::strcmp(llama_model_arch_string(companion), "nemochonk") == 0)) {
+                LOG_ERR("%s: Mistral 5 Nano MTP needs a Nano target and a Nano companion\n", __func__);
+                return false;
+            }
+
             if (llama_model_is_step35(model)) {
                 if (!llama_model_is_step35(companion)) {
                     LOG_ERR("%s: Step MTP requires a Step companion\n", __func__);
@@ -2160,6 +2390,39 @@ bool common_speculative_finalize_startup(
                 const int32_t n_heads = llama_model_n_nextn_layer(companion);
                 if (n_heads != 1) {
                     LOG_ERR("%s: DeepSeek-V4 MTP companion requires exactly one predictor layer, got %d\n",
+                            __func__, n_heads);
+                    return false;
+                }
+            } else if (llama_model_is_qwen35_family(model)) {
+                // dense and MoE are separate architectures, so compare the arch itself
+                if (std::strcmp(llama_model_arch_string(model), llama_model_arch_string(companion)) != 0) {
+                    LOG_ERR("%s: Qwen3.5 MTP requires a companion of the same architecture, target is %s and companion is %s\n",
+                            __func__, llama_model_arch_string(model), llama_model_arch_string(companion));
+                    return false;
+                }
+
+                const int32_t n_heads = llama_model_n_nextn_layer(companion);
+                if (n_heads != 1) {
+                    LOG_ERR("%s: Qwen3.5 MTP companion requires exactly one predictor layer, got %d\n",
+                            __func__, n_heads);
+                    return false;
+                }
+            } else if (llama_model_is_qwen4exp(model)) {
+                if (!llama_model_is_qwen4exp(companion)) {
+                    LOG_ERR("%s: Qwen4Exp MTP requires a Qwen4Exp companion\n", __func__);
+                    return false;
+                }
+
+                const int32_t n_heads = llama_model_n_nextn_layer(companion);
+                if (n_heads != 1) {
+                    LOG_ERR("%s: Qwen4Exp MTP companion requires exactly one predictor layer, got %d\n",
+                            __func__, n_heads);
+                    return false;
+                }
+            } else if (std::strcmp(llama_model_arch_string(model), "nemochonk") == 0) {
+                const int32_t n_heads = llama_model_n_nextn_layer(companion);
+                if (n_heads != 1) {
+                    LOG_ERR("%s: Mistral 5 Nano MTP companion requires exactly one predictor layer, got %d\n",
                             __func__, n_heads);
                     return false;
                 }
@@ -2204,10 +2467,7 @@ bool common_speculative_finalize_startup(
 
 bool common_speculative_before_draft(
         common_speculative * spec,
-        llama_model * model,
         llama_context * ctx,
-        common_sampler * sampler_src,
-        const common_params_sampling & sparams,
         llama_seq_id seq_id,
         llama_pos n_past,
         llama_token sampled,
@@ -2219,10 +2479,7 @@ bool common_speculative_before_draft(
 
     return common_speculative_checkpoint_save(
         spec->checkpoint,
-        model,
         ctx,
-        sampler_src,
-        sparams,
         seq_id,
         n_past,
         sampled,
@@ -2418,10 +2675,7 @@ bool common_speculative_commit_accepted_output(
 
 static bool common_speculative_checkpoint_save(
         common_speculative_checkpoint & ckpt,
-        llama_model * model,
         llama_context * ctx,
-        common_sampler * sampler_src,
-        const common_params_sampling & sparams,
         llama_seq_id seq_id,
         llama_pos n_past,
         llama_token sampled,
@@ -2431,26 +2685,16 @@ static bool common_speculative_checkpoint_save(
     ckpt.n_past = n_past;
     ckpt.sampled = sampled;
 
-    const int actual_mode = llama_spec_ckpt_init(ctx, ckpt_mode, max_tokens);
+    const int actual_mode = llama_spec_ckpt_init(ctx, spec_ckpt, ckpt_mode, max_tokens);
     if (actual_mode == LLAMA_SPEC_CKPT_NONE) {
         return false;
     }
     ckpt.mode = actual_mode;
 
-    ckpt.valid = llama_spec_ckpt_save(ctx, seq_id);
+    ckpt.valid = llama_spec_ckpt_save(ctx, spec_ckpt, seq_id);
     if (!ckpt.valid) {
-        llama_spec_ckpt_discard(ctx);
+        llama_spec_ckpt_discard(ctx, spec_ckpt);
         return false;
-    }
-
-    ckpt.sampler = common_sampler_init(model, sparams);
-    if (ckpt.sampler == nullptr) {
-        common_speculative_checkpoint_discard(ckpt, ctx);
-        return false;
-    }
-
-    if (sampler_src != nullptr) {
-        common_sampler_clone(sampler_src, ckpt.sampler);
     }
 
     return true;
@@ -2464,14 +2708,13 @@ void common_speculative_checkpoint_discard(
         common_speculative_checkpoint & ckpt,
         llama_context * ctx) {
     ckpt.clear();
-    llama_spec_ckpt_discard(ctx);
+    llama_spec_ckpt_discard(ctx, spec_ckpt);
 }
 
 bool common_speculative_checkpoint_restore(
         common_speculative_checkpoint & ckpt,
         common_speculative * spec,
         llama_context * ctx,
-        common_sampler * sampler_dst,
         llama_seq_id seq_id,
         common_speculative_type spec_type_used,
         llama_token sampled_before,
@@ -2485,7 +2728,7 @@ bool common_speculative_checkpoint_restore(
 
     const int step = (int) ids.size() - 1;
     const enum llama_spec_ckpt_restore_result restore_result = llama_spec_ckpt_restore_ex(
-            ctx, seq_id, ckpt.n_past, ckpt.mode == LLAMA_SPEC_CKPT_PER_STEP ? step : 0);
+            ctx, spec_ckpt, seq_id, ckpt.n_past, ckpt.mode == LLAMA_SPEC_CKPT_PER_STEP ? step : 0);
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
         LOG_ERR("%s: seq_id=%d speculative checkpoint restore failed\n", __func__, (int) seq_id);
         common_speculative_checkpoint_discard(ckpt, ctx);
@@ -2493,15 +2736,6 @@ bool common_speculative_checkpoint_restore(
     }
 
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_DIRECT) {
-        if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
-        }
-        if (sampler_dst != nullptr) {
-            for (llama_token id : ids) {
-                common_sampler_accept(sampler_dst, ctx, id, true);
-            }
-        }
-
         if (common_speculative_has_target_features(spec) && !mtp_hidden_state_pre.empty()) {
             if (!common_speculative_commit_accepted_hidden_rows(
                     spec,
@@ -2521,10 +2755,6 @@ bool common_speculative_checkpoint_restore(
         LOG_DBG("%s: seq_id=%d per-step restore: step=%d (rejected %d drafts)\n",
                 __func__, (int) seq_id, step, (int) (n_draft - (ids.size() - 1)));
     } else {
-        if (ckpt.sampler != nullptr && sampler_dst != nullptr) {
-            common_sampler_clone(ckpt.sampler, sampler_dst);
-        }
-
         if (!ids.empty()) {
             const int n_re = (int) ids.size();
             std::vector<float> redecoded_hidden;
@@ -2570,12 +2800,6 @@ bool common_speculative_checkpoint_restore(
             }
             llama_batch_free(re_batch);
 
-            if (sampler_dst != nullptr) {
-                for (llama_token id : ids) {
-                    common_sampler_accept(sampler_dst, ctx, id, true);
-                }
-            }
-
             LOG_DBG("%s: seq_id=%d spec checkpoint restored: re-decoded %d tokens (rejected %d drafts)\n",
                     __func__, (int) seq_id, n_re, (int) (n_draft - (ids.size() - 1)));
         }
@@ -2588,7 +2812,6 @@ bool common_speculative_checkpoint_restore(
 bool common_speculative_commit(
         common_speculative * spec,
         llama_context * ctx,
-        common_sampler * sampler_dst,
         llama_seq_id seq_id,
         llama_token sampled_before,
         const std::vector<llama_token> & ids,
@@ -2618,19 +2841,20 @@ bool common_speculative_commit(
         }
     }
 
+    const llama_pos feature_pos_base = common_speculative_has_dflash_family(spec) ? pos_base - 1 : pos_base;
+
     if (any_rejected && ckpt.valid) {
         const bool restored = common_speculative_checkpoint_restore(
             ckpt,
             spec,
             ctx,
-            sampler_dst,
             seq_id,
             spec_type_used,
             sampled_before,
             ids,
             n_draft,
             mtp_hidden_state_pre,
-            pos_base);
+            feature_pos_base);
         return restored;
     }
 
@@ -2640,7 +2864,7 @@ bool common_speculative_commit(
                 ctx,
                 spec_type_used,
                 seq_id,
-                pos_base,
+                feature_pos_base,
                 sampled_before,
                 ids,
                 accepted_output_indices)) {
@@ -2770,13 +2994,13 @@ static void mtp_invalidate_cached_draft(common_speculative_state_mtp & state, ll
     }
 
     it->second.last_id = -1;
-    it->second.prob = 0.0f;
+    it->second.logits_idx = -1;
 }
 
 static void mtp_invalidate_cached_drafts(common_speculative_state_mtp & state) {
     for (auto & entry : state.draft_cache_by_seq) {
         entry.second.last_id = -1;
-        entry.second.prob = 0.0f;
+        entry.second.logits_idx = -1;
     }
 }
 
@@ -2911,6 +3135,28 @@ llama_context * common_speculative_get_companion_ctx(common_speculative * spec) 
     return nullptr;
 }
 
+std::vector<const llama_context *> common_speculative_get_draft_contexts(const common_speculative * spec) {
+    std::vector<const llama_context *> result;
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (const auto & impl : spec->impls) {
+        const llama_context * ctx = nullptr;
+        if (const auto * state = dynamic_cast<const common_speculative_state_draft *>(impl.get())) {
+            ctx = state->ctx_dft;
+        } else if (const auto * state = dynamic_cast<const common_speculative_state_mtp *>(impl.get())) {
+            ctx = state->ctx_mtp;
+        } else if (const auto * state = dynamic_cast<const common_speculative_state_dflash *>(impl.get())) {
+            ctx = state->ctx_dft;
+        }
+        if (ctx != nullptr) {
+            result.push_back(ctx);
+        }
+    }
+    return result;
+}
+
 static int32_t mtp_accept_batch(
         common_speculative_state_mtp & state,
         const llama_batch & accepted_batch,
@@ -2924,6 +3170,7 @@ static int32_t mtp_accept_batch(
     if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, hidden_rows, hidden_rows_floats)) {
         return -1;
     }
+    state.sample_pending();
     if (mtp_update_kv_cache(state.ctx_mtp, accepted_batch, false, state.mtp_heads_active) != 0) {
         return -1;
     }
@@ -2945,7 +3192,7 @@ static int32_t mtp_accept_batch(
         if (!llama_set_draft_input_hidden_state_copy(state.ctx_mtp, last.embd.data(), last.embd.size())) {
             return -1;
         }
-        last.last_id = common_sampler_sample_speculative(nullptr, state.ctx_mtp, accepted_batch.n_tokens - 1, &last.prob);
+        last.logits_idx = accepted_batch.n_tokens - 1;
     }
 
     return 0;
@@ -3075,6 +3322,7 @@ int32_t common_speculative_on_target_batch(
     if (!llama_set_draft_input_hidden_state_copy(mtp_state->ctx_mtp, conditioned_hidden_rows, hidden_rows_storage.size())) {
         return -1;
     }
+    mtp_state->sample_pending();
     const int32_t ret = mtp_update_kv_cache(mtp_state->ctx_mtp, batch, true, mtp_state->mtp_heads_active);
     mtp_invalidate_cached_draft(*mtp_state, seq_id);
     return ret;
@@ -3126,12 +3374,17 @@ void common_speculative_context_shift(
         spec->last_step_target_only = false;
         spec->t_step_start_us = 0;
     }
-    if (auto * ctx_mtp = common_speculative_get_companion_ctx(spec); ctx_mtp != nullptr) {
+    auto * dflash_state = common_speculative_get_dflash_state(spec);
+    if (dflash_state == nullptr) {
+        auto * ctx_mtp = common_speculative_get_companion_ctx(spec);
+        if (ctx_mtp == nullptr) {
+            return;
+        }
         llama_kv_cache_seq_rm (ctx_mtp, seq_id, kv_keep, kv_keep + kv_discard);
         llama_kv_cache_seq_add(ctx_mtp, seq_id, kv_keep + kv_discard, kv_past, -kv_discard);
     }
 
-    if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
+    if (dflash_state != nullptr) {
         dflash_context_shift(*dflash_state, kv_keep, kv_discard, kv_past);
     }
 }
@@ -3179,15 +3432,16 @@ std::vector<llama_token> mtp_speculative_gen_draft(
     llama_set_mtp_op_type(ctx, MTP_OP_DRAFT_GEN);
 
     float prob;
-    auto prob_ptr = p_min > 0 ? &prob : nullptr;
+    auto prob_ptr = n_draft > 1 && p_min > 0 ? &prob : nullptr;
 
     llama_token current_input_id = id_last;
     llama_pos current_n_past = n_past;
 
     auto & last = mtp_get_last_embd(state, seq_id);
+    state.sample_pending(seq_id, prob_ptr != nullptr);
     int i0 = 0;
     if (last.last_id >= 0) {
-        if (last.prob < p_min) {
+        if (prob_ptr && last.prob < p_min) {
             n_draft = 1;
         }
         current_input_id = last.last_id;
@@ -3276,14 +3530,15 @@ int32_t mtp_update_kv_cache(struct llama_context * ctx, const llama_batch& batch
     LOG_DBG("[MTP-UPDATE|%s] Updating %d tokens for seq_id %d from pos %d...\n",
             is_prompt_warmup ? "PROMPT_WARMUP" : "GEN_ACCEPTED", batch.n_tokens, seq_id, (int)start_pos);
 
-    // We never need all logits. We only need the logits of the last token so we can sample
-    // the next draft token. In the MTP_OP_WARMUP case we do not need logits at all, but just
-    // in case we also get the logits of the last token.
+    // Warmup only updates MTP state and does not need logits.
+    // Accepted-token updates need only the final logit for the next draft.
     llama_batch mtp_batch = batch;
     for (int i = 0; i < mtp_batch.n_tokens; ++i) {
         mtp_batch.logits[i] = false;
     }
-    mtp_batch.logits[mtp_batch.n_tokens-1] = true;
+    if (!is_prompt_warmup) {
+        mtp_batch.logits[mtp_batch.n_tokens-1] = true;
+    }
     if (is_prompt_warmup) {
         llama_set_mtp_n_heads(ctx, mtp_heads);
         llama_set_mtp_step_idx(ctx, 0);
@@ -3300,6 +3555,7 @@ int32_t mtp_update_kv_cache(struct llama_context * ctx, const llama_batch& batch
     llama_set_mtp_op_type(ctx, MTP_OP_NONE);
     return ret;
 }
+
 common_speculative_round_result common_speculative_run_round(
         common_speculative * spec,
         llama_model * model,
@@ -3371,21 +3627,25 @@ common_speculative_round_result common_speculative_run_round(
         draft_history,
         result.sampled_before,
         n_past,
-        seq_id);
+        seq_id,
+        &sparams);
     auto & draft = draft_result.tokens;
-
+    auto & proposal_dists = draft_result.proposal_dists;
     const int min_usable_draft = params.get_min_usable_stage_n_min();
     if ((int) draft.size() < min_usable_draft || (draft.empty() && !draft_result.target_only)) {
+        return result;
+    }
+
+    if (!proposal_dists.empty() && proposal_dists.size() != draft.size()) {
+        result.failed = true;
+        result.error = "DFlash2 proposal distribution count does not match draft";
         return result;
     }
 
     if (common_speculative_needs_checkpoint(model)) {
         if (!common_speculative_before_draft(
                 spec,
-                model,
                 ctx,
-                sampler,
-                sparams,
                 seq_id,
                 n_past,
                 result.sampled_before,
@@ -3416,10 +3676,11 @@ common_speculative_round_result common_speculative_run_round(
         result.error = "speculative verify decode failed";
         return result;
     }
-
     std::vector<llama_token> ids;
     try {
-        ids = common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft);
+        ids = proposal_dists.empty()
+            ? common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft)
+            : common_sampler_sample_and_accept_n(sampler, ctx, verify_indices, draft, proposal_dists);
     } catch (const std::exception & e) {
         llama_batch_free(verify_batch);
         result.failed = true;
@@ -3433,16 +3694,20 @@ common_speculative_round_result common_speculative_run_round(
     }
 
     if (!ids.empty()) {
-        common_speculative_commit(
+        if (!common_speculative_commit(
             spec,
             ctx,
-            sampler,
             seq_id,
             result.sampled_before,
             ids,
             (int) draft.size(),
             n_past + 1,
-            accepted_output_indices);
+            accepted_output_indices)) {
+            llama_batch_free(verify_batch);
+            result.failed = true;
+            result.error = "speculative checkpoint commit failed";
+            return result;
+        }
         result.ids = std::move(ids);
         result.used_speculative = true;
     }

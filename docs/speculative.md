@@ -26,7 +26,7 @@ See:
 
 These implementations search the token history for patterns and use matching sequences as draft candidates.
 They require no additional model but rely on patterns that have already appeared in the generated text.
-An example to use this approach can be the rewriting of source code by a LLM.
+An example to use this approach can be the rewriting of source code by an LLM.
 
 #### n-gram Map (`ngram-simple`)
 
@@ -152,6 +152,9 @@ Examples:
 ```bash
 # Single-stage MTP
 ./llama-server [...] --spec-type mtp:n_max=1,p_min=0.0
+
+# MTP from a predictor-only companion GGUF
+./llama-server [...] --model-draft mtp-companion.gguf --spec-type mtp:n_max=1,p_min=0.0
 
 # Single-stage ngram-mod
 ./llama-server [...] --spec-type ngram-mod:n_max=64,n_min=48,ngram_size_n=24

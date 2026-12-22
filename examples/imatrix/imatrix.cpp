@@ -6,6 +6,7 @@
 //
 
 #include "common.h"
+#include "speculative.h"
 #include "llama.h"
 #include "llama-spec-features.h"
 
@@ -21,6 +22,7 @@
 #include <unordered_map>
 #include <algorithm>
 #include <optional>
+#include <tuple>
 #include <sstream>
 
 #if defined(_MSC_VER)
@@ -226,6 +228,7 @@ static void print_usage(int argc, char ** argv, const gpt_params & params) {
 
     LOG_TEE("\nimatrix-specific options:\n\n");
     LOG_TEE("  -lsim, --layer-similarity    collect layer similarity data\n");
+    LOG_TEE("  --first-moments              also store the mean of every input column (for llama-quantize --mean-rule)\n");
     LOG_TEE("\nexample usage:\n");
     LOG_TEE("\n    %s \\\n"
             "       -m model.gguf -f some-text.txt [-o imatrix.dat] [--process-output] [--verbosity 1] \\\n"
@@ -239,7 +242,32 @@ struct Stats {
     std::vector<int> counts;
     int ncall = 0;
     int n_as = 1;
+    // first moments (--first-moments): sum of the inputs, their counts and the number of calls they come from
+    std::vector<double> sums;
+    std::vector<int> scounts;
+    int scall = 0;
 };
+
+// The first moments of entry "X.weight" are stored as an extra entry "X.in_mean", in the same form as every entry
+// (the value times the number of calls), so that readers that do not know it keep working.
+static const std::string k_mean_suffix = ".in_mean";
+
+static std::string mean_entry_name(const std::string & name) {
+    const std::string w = ".weight";
+    const bool has_w = name.size() > w.size() && name.compare(name.size() - w.size(), w.size(), w) == 0;
+    return (has_w ? name.substr(0, name.size() - w.size()) : name) + k_mean_suffix;
+}
+
+static bool is_mean_entry(const std::string & name) {
+    return name.size() > k_mean_suffix.size() && name.compare(name.size() - k_mean_suffix.size(), k_mean_suffix.size(), k_mean_suffix) == 0;
+}
+
+static inline void add_first_moments(int n, const float * x, double * sums, int * counts) {
+    for (int i = 0; i < n; ++i) {
+        sums[i] += x[i];
+        ++counts[i];
+    }
+}
 
 class IMatrixCollector {
 public:
@@ -249,6 +277,7 @@ public:
     void save_imatrix(int ncall = -1) const;
     bool load_imatrix(const char * file_name);
     void set_collect_lsim(bool yes_or_no) { m_collect_lsim = yes_or_no; }
+    void set_first_moments(bool yes_or_no) { m_first_moments = yes_or_no; }
     void print_layer_importance();
 private:
     std::unordered_map<std::string, Stats> m_stats;
@@ -265,6 +294,7 @@ private:
     std::vector<std::pair<double,int>>     m_attn_sim;
     std::vector<std::pair<double,int>>     m_ffn_sim;
     bool                                   m_collect_lsim = false;
+    bool                                   m_first_moments = false;
 
     std::optional<int> layer_index(const std::string& name) const {
         if (name == m_params.output_tensor_name && m_last_layer < 199) {
@@ -478,6 +508,14 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
         else if (e.n_as != n_as) {
             fprintf(stderr, "Oops: inconsistent n_as for %s (%d vs %d)\n", wname.c_str(), e.n_as, n_as);
         }
+        if (m_first_moments) {
+            if (e.sums.size() != e.values.size()) {
+                e.sums.assign(e.values.size(), 0.0);
+                e.scounts.assign(e.values.size(), 0);
+                e.scall = 0;
+            }
+            ++e.scall;
+        }
         if (m_params.verbosity > 1) {
             printf("%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_call, wname.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[2], (int)src1->type);
         }
@@ -500,6 +538,9 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
                     if (add_and_check_nans(src1->ne[0], x, e.values.data() + e_start, e.counts.data() + e_start)) {
                         fprintf(stderr, "detected NaNs in %s\n", wname.c_str());
                         exit(1);
+                    }
+                    if (m_first_moments) {
+                        add_first_moments(src1->ne[0], x, e.sums.data() + e_start, e.scounts.data() + e_start);
                     }
                     //for (int j = 0; j < (int)src1->ne[0]; ++j) {
                     //    e.values[e_start + j] += x[j]*x[j];
@@ -572,6 +613,14 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
             exit(1); //GGML_ABORT("fatal error");
         }
         ++e.ncall;
+        if (m_first_moments) {
+            if (e.sums.size() != e.values.size()) {
+                e.sums.assign(e.values.size(), 0.0);
+                e.scounts.assign(e.values.size(), 0);
+                e.scall = 0;
+            }
+            ++e.scall;
+        }
         if (m_params.verbosity > 1) {
             printf("%s[%d]: %32s, %s, %5d x %5d, %d\n", __func__, m_last_call, wname.c_str(), ggml_op_name(t->op), (int)src1->ne[0], (int)src1->ne[1], (int)src1->type);
         }
@@ -585,6 +634,9 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
                 if (add_and_check_nans(src1->ne[0], x, values, counts)) {
                     fprintf(stderr, "detected NaNs in %s\n", wname.c_str());
                     exit(1);
+                }
+                if (m_first_moments) {
+                    add_first_moments(src1->ne[0], x, e.sums.data() + i02*src0->ne[0], e.scounts.data() + i02*src0->ne[0]);
                 }
                 //for (int j = 0; j < (int)src1->ne[0]; ++j) {
                 //    values[j] += x[j]*x[j];
@@ -695,6 +747,11 @@ void IMatrixCollector::save_imatrix(int ncall) const {
         fprintf(stderr, "%s: warning: storing only %zu out of %zu entries\n", __func__, to_store.size(), m_stats.size());
     }
 
+    for (const auto & name : to_store) {
+        const auto & stat = m_stats.at(name);
+        if (stat.scall > 0 && stat.sums.size() == stat.values.size()) n_entries++;
+    }
+
     std::ofstream out(fname, std::ios::binary);
     out.write((const char *) &n_entries, sizeof(n_entries));
     for (const auto & name : to_store) {
@@ -709,6 +766,19 @@ void IMatrixCollector::save_imatrix(int ncall) const {
             std::vector<float> tmp(nval);
             for (int i = 0; i < nval; i++) {
                 tmp[i] = (stat.values[i] / static_cast<float>(stat.counts[i])) * static_cast<float>(stat.ncall);
+            }
+            out.write((const char*)tmp.data(), nval*sizeof(float));
+        }
+        if (stat.scall > 0 && stat.sums.size() == stat.values.size()) {
+            const std::string mname = mean_entry_name(name);
+            len = mname.size();
+            out.write((const char *) &len, sizeof(len));
+            out.write(mname.c_str(), len);
+            out.write((const char *) &stat.scall, sizeof(stat.scall));
+            out.write((const char *) &nval, sizeof(nval));
+            std::vector<float> tmp(nval);
+            for (int i = 0; i < nval; i++) {
+                tmp[i] = stat.scounts[i] > 0 ? float(stat.sums[i] / stat.scounts[i]) * static_cast<float>(stat.scall) : 0.0f;
             }
             out.write((const char*)tmp.data(), nval*sizeof(float));
         }
@@ -741,6 +811,7 @@ bool IMatrixCollector::load_imatrix(const char * fname) {
         printf("%s: no data in file %s\n", __func__, fname);
         return false;
     }
+    std::vector<std::tuple<std::string, int, std::vector<float>>> means;
     for (int i = 0; i < n_entries; ++i) {
         int len; in.read((char *)&len, sizeof(len));
         std::vector<char> name_as_vec(len+1);
@@ -751,6 +822,25 @@ bool IMatrixCollector::load_imatrix(const char * fname) {
         }
         name_as_vec[len] = 0;
         std::string name{name_as_vec.data()};
+        if (is_mean_entry(name)) {
+            int ncall, nval;
+            in.read((char *)&ncall, sizeof(ncall));
+            in.read((char *)&nval, sizeof(nval));
+            if (in.fail() || nval < 1) {
+                printf("%s: failed reading number of values for entry %d\n",__func__,i);
+                m_stats = {};
+                return false;
+            }
+            std::vector<float> tmp(nval);
+            in.read((char*)tmp.data(), nval*sizeof(float));
+            if (in.fail()) {
+                printf("%s: failed reading data for entry %d\n",__func__,i);
+                m_stats = {};
+                return false;
+            }
+            means.emplace_back(std::move(name), ncall, std::move(tmp));
+            continue;
+        }
         auto & e = m_stats[std::move(name)];
         int ncall;
         in.read((char*)&ncall, sizeof(ncall));
@@ -782,6 +872,33 @@ bool IMatrixCollector::load_imatrix(const char * fname) {
         }
         e.ncall += ncall;
 
+    }
+    int n_without = 0;
+    for (auto & [name, ncall, tmp] : means) {
+        const std::string stem = name.substr(0, name.size() - k_mean_suffix.size());
+        auto it = m_stats.find(stem + ".weight");
+        if (it == m_stats.end()) it = m_stats.find(stem);
+        if (it == m_stats.end() || it->second.values.size() != tmp.size()) {
+            printf("%s: no matching entry for %s in %s - ignoring it\n", __func__, name.c_str(), fname);
+            continue;
+        }
+        auto & e = it->second;
+        if (e.sums.size() != tmp.size()) {
+            e.sums.assign(tmp.size(), 0.0);
+            e.scounts.assign(tmp.size(), 0);
+            e.scall = 0;
+        }
+        for (size_t i = 0; i < tmp.size(); i++) {
+            e.sums[i] += tmp[i];
+            e.scounts[i] += ncall;
+        }
+        e.scall += ncall;
+    }
+    if (m_first_moments) {
+        for (const auto & kv : m_stats) if (kv.second.sums.empty()) ++n_without;
+        if (n_without > 0) {
+            printf("%s: %d entries of %s have no first moments: their means will cover the new data only\n", __func__, n_without, fname);
+        }
     }
     return true;
 }
@@ -872,6 +989,7 @@ static void process_logits(
 
 static gpt_params build_draft_imatrix_params(const gpt_params & params) {
     gpt_params draft_params = params;
+    common_speculative_reset_draft_offload_defaults(draft_params);
 
     draft_params.model = params.speculative.model;
     draft_params.model_url.clear();
@@ -1099,6 +1217,7 @@ int main(int argc, char ** argv) {
     params.verbosity = 1;
 
     bool lsim = false;
+    bool first_moments = false;
     //
     // Do not pollute common with totally imatrix specific arguments as it was done in mainline.
     // Instead, parse imatrix specific args here, push unknown args into a new array of args,
@@ -1111,6 +1230,8 @@ int main(int argc, char ** argv) {
         std::string arg{argv[i]};
         if (arg == "-lsim" || arg == "--layer-similarity") {
             lsim = true;
+        } else if (arg == "--first-moments") {
+            first_moments = true;
         } else {
             args.push_back(argv[i]);
         }
@@ -1125,6 +1246,7 @@ int main(int argc, char ** argv) {
 
     g_target_collector.set_params(params);
     g_target_collector.set_collect_lsim(lsim);
+    g_target_collector.set_first_moments(first_moments);
 
     for (const auto & in_file : params.in_files) {
         printf("%s : loading imatrix from '%s'\n", __func__, in_file.c_str());
@@ -1162,6 +1284,7 @@ int main(int argc, char ** argv) {
         gpt_params draft_params = build_draft_imatrix_params(params);
         g_draft_collector.set_params(draft_params);
         g_draft_collector.set_collect_lsim(lsim);
+        g_draft_collector.set_first_moments(first_moments);
         draft_params.cb_eval_user_data = &g_draft_collector;
         auto mparams_dft = common_model_params_to_llama(draft_params);
 
@@ -1232,6 +1355,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "%s : failed to init\n", __func__);
         return 1;
     }
+    fp8_auto_warning(model, params.fp8_precision);
 
     if (!use_paired_gemma4_mtp && llama_model_is_gemma4_mtp_assistant(model) && !params.process_output) {
         fprintf(stderr, "%s: warning: standalone Gemma 4 assistant imatrix does not exercise the assistant layers. Use '-m <target> -md <assistant> --spec-type mtp:n_max=1,p_min=0.0' for meaningful calibration.\n", __func__);

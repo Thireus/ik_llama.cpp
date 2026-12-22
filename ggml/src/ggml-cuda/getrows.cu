@@ -6,6 +6,7 @@
 //
 
 #include "getrows.cuh"
+#include "f8.cuh"
 #include "dequantize.cuh"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
@@ -17,8 +18,8 @@ static __global__ void k_get_rows(
             /*size_t nb00,*/ size_t nb01, size_t nb02, size_t nb03,
             size_t s10, size_t s11, size_t s12/*, size_t s13*/) {
 
-    const int i00 = (blockIdx.x*blockDim.x + threadIdx.x)*2;
-    const int i10 = blockDim.y*blockIdx.y + threadIdx.y;
+    const int i00 = (blockIdx.y*blockDim.x + threadIdx.x)*2;
+    const int i10 =  blockIdx.x*blockDim.y + threadIdx.y;
     const int i11 = (blockIdx.z*blockDim.z + threadIdx.z)/ne12;
     const int i12 = (blockIdx.z*blockDim.z + threadIdx.z)%ne12;
 
@@ -57,8 +58,8 @@ static __global__ void k_get_rows_float(
             /*size_t nb00,*/ size_t nb01, size_t nb02, size_t nb03,
             size_t s10, size_t s11, size_t s12/*, size_t s13*/) {
 
-    const int i00 = blockIdx.x*blockDim.x + threadIdx.x;
-    const int i10 = blockDim.y*blockIdx.y + threadIdx.y;
+    const int i00 =  blockIdx.y*blockDim.x + threadIdx.x;
+    const int i10 =  blockIdx.x*blockDim.y + threadIdx.y;
     const int i11 = (blockIdx.z*blockDim.z + threadIdx.z)/ne12;
     const int i12 = (blockIdx.z*blockDim.z + threadIdx.z)%ne12;
 
@@ -70,7 +71,13 @@ static __global__ void k_get_rows_float(
     dst_t * dst_row = dst + i10*s1 + i11*s2 + i12*s3;
     const src0_t * src0_row = (const src0_t *)((const char *)src0 + i01*nb01 + i11*nb02 + i12*nb03);
 
-    dst_row[i00] = i01 >= 0 && i01 < ne01 ? dst_t(src0_row[i00]) : dst_t(0);
+    if constexpr (std::is_same_v<src0_t, ggml_fp8_e4m3_t>) {
+        dst_row[i00] = i01 >= 0 && i01 < ne01 ? dst_t(ggml_cuda_f8_value<ggml_cuda_f8_row>(src0_row, i00)) : dst_t(0);
+    } else if constexpr (std::is_same_v<src0_t, ggml_cuda_f8_block>) {
+        dst_row[i00] = i01 >= 0 && i01 < ne01 ? dst_t(ggml_cuda_f8_value<ggml_cuda_f8_block>(src0_row, i00)) : dst_t(0);
+    } else {
+        dst_row[i00] = i01 >= 0 && i01 < ne01 ? dst_t(src0_row[i00]) : dst_t(0);
+    }
 }
 
 template<int qk, int qr, dequantize_kernel_t dq>
@@ -81,7 +88,8 @@ static void get_rows_cuda(const ggml_tensor * src0, const ggml_tensor * src1, gg
 
     const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
     const int block_num_x = (ne00 + 2*CUDA_GET_ROWS_BLOCK_SIZE - 1) / (2*CUDA_GET_ROWS_BLOCK_SIZE);
-    const dim3 block_nums(block_num_x, ne10, ne11*ne12);
+    GGML_ASSERT(ne11*ne12 < 65536);
+    const dim3 block_nums(ne10, block_num_x, ne11*ne12);
 
     // strides in elements
     //const size_t s0 = nb0 / ggml_element_size(dst);
@@ -115,7 +123,8 @@ static void get_rows_cuda_float(const ggml_tensor * src0, const ggml_tensor * sr
 
     const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
     const int block_num_x = (ne00 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
-    const dim3 block_nums(block_num_x, ne10, ne11*ne12);
+    GGML_ASSERT(ne11*ne12 < 65536);
+    const dim3 block_nums(ne10, block_num_x, ne11*ne12);
 
     // strides in elements
     //const size_t s0 = nb0 / ggml_element_size(dst);
@@ -259,6 +268,15 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             break;
         case GGML_TYPE_Q8_0:
             get_rows_cuda<QK8_0, QR8_0, dequantize_q8_0>(src0, src1, dst, src0_d, src1_i32, dst_d, stream);
+            break;
+        case GGML_TYPE_NVFP4_KS:
+            get_rows_cuda<QK_NVFP4/4, QR_NVFP4, dequantize_nvfp4_ks>(src0, src1, dst, src0_d, src1_i32, dst_d, stream);
+            break;
+        case GGML_TYPE_F8_E4M3_KS:
+            get_rows_cuda_float(src0, src1, dst, (const ggml_fp8_e4m3_t *)src0_d, src1_i32, dst_d, stream);
+            break;
+        case GGML_TYPE_F8_E4M3_B128:
+            get_rows_cuda_float(src0, src1, dst, (const ggml_cuda_f8_block *)src0_d, src1_i32, dst_d, stream);
             break;
         default:
             // TODO: k-quants

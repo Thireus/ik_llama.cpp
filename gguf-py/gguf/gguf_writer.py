@@ -137,7 +137,7 @@ class GGUFWriter:
 
                 size = prod(shape)
 
-                if "_exps." in name:
+                if "_exps." in name and not name.endswith((".scale", ".input_scale")):
                     expert_count = shape[-2 if ".bias" in name else -3]
                     expert_params += (size // expert_count)
                     expert_sum += expert_count
@@ -373,7 +373,7 @@ class GGUFWriter:
         raw_dtype: GGMLQuantizationType | None = None,
     ) -> None:
         if self.endianess == GGUFEndian.BIG:
-            tensor.byteswap(inplace=True)
+            tensor = tensor.byteswap(inplace=True)
         if self.use_temp_file and self.temp_file is None:
             fp = tempfile.SpooledTemporaryFile(mode="w+b", max_size=256 * 1024 * 1024)
             fp.seek(0)
@@ -400,7 +400,7 @@ class GGUFWriter:
         assert self.fout is not None
 
         if self.endianess == GGUFEndian.BIG:
-            tensor.byteswap(inplace=True)
+            tensor = tensor.byteswap(inplace=True)
 
         file_id = -1
         for i, tensors in enumerate(self.tensors):
@@ -622,6 +622,55 @@ class GGUFWriter:
     def add_languages(self, languages: Sequence[str]) -> None:
         self.add_array(Keys.General.LANGUAGES, languages)
 
+    def add_datasets(self, datasets: Sequence[str]) -> None:
+        self.add_array(Keys.General.DATASETS, datasets)
+
+    def add_tensor_extra_prec_a4(self, tensor_names: Sequence[str], values: Sequence[bool]) -> None:
+        self.add_array('general.tensor_extra.name', list(tensor_names))
+        self.add_array('general.tensor_extra.prec_a4', list(values))
+
+    def add_full_attention_interval(self, interval: int) -> None:
+        self.add_uint32('{arch}.full_attention_interval'.format(arch=self.arch), interval)
+
+    def add_recurrent_layers(self, value: Sequence[bool]) -> None:
+        self.add_array('{arch}.attention.recurrent_layers'.format(arch=self.arch), value)
+
+    def add_attention_compress_ratios(self, values: Sequence[int]) -> None:
+        self.add_array('{arch}.attention.compress_ratios'.format(arch=self.arch), values)
+
+    def add_hyper_connection_low_rank(self, value: int) -> None:
+        self.add_uint32('{arch}.hyper_connection.low_rank'.format(arch=self.arch), value)
+
+    def add_ple_layers(self, values: Sequence[int]) -> None:
+        self.add_array('{arch}.ple.layers'.format(arch=self.arch), values)
+
+    def add_ple_ngram_size(self, value: int) -> None:
+        self.add_uint32('{arch}.ple.ngram_size'.format(arch=self.arch), value)
+
+    def add_ple_heads_per_ngram(self, value: int) -> None:
+        self.add_uint32('{arch}.ple.heads_per_ngram'.format(arch=self.arch), value)
+
+    def add_ple_conv_kernel(self, value: int) -> None:
+        self.add_uint32('{arch}.ple.conv_kernel'.format(arch=self.arch), value)
+
+    def _add_u64_array(self, key: str, values: Sequence[int]) -> None:
+        self.add_key_value(key, list(values), GGUFValueType.ARRAY, GGUFValueType.UINT64)
+
+    def add_ple_layer_multipliers(self, values: Sequence[int]) -> None:
+        self._add_u64_array('{arch}.ple.layer_multipliers'.format(arch=self.arch), values)
+
+    def add_ple_head_offsets(self, values: Sequence[int]) -> None:
+        self._add_u64_array('{arch}.ple.head_offsets'.format(arch=self.arch), values)
+
+    def add_ple_head_vocab_sizes(self, values: Sequence[int]) -> None:
+        self._add_u64_array('{arch}.ple.head_vocab_sizes'.format(arch=self.arch), values)
+
+    def add_ple_eos_token_id(self, value: int) -> None:
+        self.add_uint32('{arch}.ple.eos_token_id'.format(arch=self.arch), value)
+
+    def add_ple_image_token_id(self, value: int) -> None:
+        self.add_uint32('{arch}.ple.image_token_id'.format(arch=self.arch), value)
+
     def add_tensor_data_layout(self, layout: str) -> None:
         self.add_string(Keys.LLM.TENSOR_DATA_LAYOUT.format(arch=self.arch), layout)
 
@@ -652,6 +701,15 @@ class GGUFWriter:
     def add_convnext_block_count(self, length: int) -> None:
         self.add_uint32(Keys.ConvNext.BLOCK_COUNT.format(arch=self.arch), length)
 
+    def add_loop_start(self, start: int) -> None:
+        self.add_uint32(Keys.Loop.START.format(arch=self.arch), start)
+
+    def add_loop_end(self, end: int) -> None:
+        self.add_uint32(Keys.Loop.END.format(arch=self.arch), end)
+
+    def add_loop_count(self, count: int) -> None:
+        self.add_uint32(Keys.Loop.COUNT.format(arch=self.arch), count)
+
     def add_shortconv_l_cache(self, length: int) -> None:
         self.add_uint32(Keys.ShortConv.L_CACHE.format(arch=self.arch), length)
 
@@ -667,11 +725,20 @@ class GGUFWriter:
         else:
             self.add_array(Keys.LLM.FEED_FORWARD_LENGTH.format(arch=self.arch), length)
 
-    def add_expert_feed_forward_length(self, length: int) -> None:
-        self.add_uint32(Keys.LLM.EXPERT_FEED_FORWARD_LENGTH.format(arch=self.arch), length)
+    def add_expert_feed_forward_length(self, length: int | Sequence[int]) -> None:
+        if isinstance(length, int):
+            self.add_uint32(Keys.LLM.EXPERT_FEED_FORWARD_LENGTH.format(arch=self.arch), length)
+        else:
+            self.add_array(Keys.LLM.EXPERT_FEED_FORWARD_LENGTH.format(arch=self.arch), length)
 
     def add_expert_shared_feed_forward_length(self, length: int) -> None:
         self.add_uint32(Keys.LLM.EXPERT_SHARED_FEED_FORWARD_LENGTH.format(arch=self.arch), length)
+
+    def add_expert_latent_length(self, length: int) -> None:
+        self.add_uint32(Keys.LLM.EXPERT_LATENT_LENGTH.format(arch=self.arch), length)
+
+    def add_attn_res_block_size(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.ATTN_RES_BLOCK_SIZE.format(arch=self.arch), value)
 
     def add_expert_chunk_feed_forward_length(self, length: int) -> None:
         self.add_uint32(Keys.LLM.EXPERT_CHUNK_FEED_FORWARD_LENGTH.format(arch=self.arch), length)
@@ -709,6 +776,30 @@ class GGUFWriter:
         else:
             self.add_array(Keys.Attention.HEAD_COUNT_KV.format(arch=self.arch), count)
 
+    def add_num_loops(self, n: int) -> None:
+        self.add_uint32(Keys.Nanbeige.NUM_LOOPS.format(arch=self.arch), n)
+
+    def add_mhc_start(self, value: int) -> None:
+        self.add_uint32(Keys.MHC.START.format(arch=self.arch), value)
+
+    def add_mhc_end(self, value: int) -> None:
+        self.add_uint32(Keys.MHC.END.format(arch=self.arch), value)
+
+    def add_mhc_streams(self, value: int) -> None:
+        self.add_uint32(Keys.MHC.STREAMS.format(arch=self.arch), value)
+
+    def add_mhc_iterations(self, value: int) -> None:
+        self.add_uint32(Keys.MHC.ITERATIONS.format(arch=self.arch), value)
+
+    def add_mhc_fixed_identity(self, value: bool) -> None:
+        self.add_bool(Keys.MHC.FIXED_IDENTITY.format(arch=self.arch), value)
+
+    def add_mhc_pre_scale(self, value: float) -> None:
+        self.add_float32(Keys.MHC.PRE_SCALE.format(arch=self.arch), value)
+
+    def add_skip_loop_final_norm(self, value: bool) -> None:
+        self.add_bool(Keys.Nanbeige.SKIP_LOOP_FINAL_NORM.format(arch=self.arch), value)
+
     def add_key_length(self, length: int) -> None:
         self.add_uint32(Keys.Attention.KEY_LENGTH.format(arch=self.arch), length)
 
@@ -733,6 +824,12 @@ class GGUFWriter:
     def add_sliding_window_pattern(self, value: Sequence[bool]) -> None:
         self.add_array(Keys.Attention.SLIDING_WINDOW_PATTERN.format(arch=self.arch), value)
 
+    def add_rope_pattern(self, value: Sequence[bool]) -> None:
+        self.add_array(Keys.Attention.ROPE_PATTERN.format(arch=self.arch), value)
+
+    def add_swiglu_clamp_exp(self, values: Sequence[float]) -> None:
+        self.add_array(Keys.LLM.SWIGLU_CLAMP_EXP.format(arch=self.arch), values)
+
     def add_dense_features_dims(self, dense:str, in_f:int, out_f:int) -> None:
         self.add_uint32(Keys.LLM.DENSE_FEAT_IN_SIZE.format(arch=self.arch, dense=dense), in_f)
         self.add_uint32(Keys.LLM.DENSE_FEAT_OUT_SIZE.format(arch=self.arch, dense=dense), out_f)
@@ -748,6 +845,18 @@ class GGUFWriter:
 
     def add_final_logit_softcapping(self, value: float) -> None:
         self.add_float32(Keys.LLM.FINAL_LOGIT_SOFTCAPPING.format(arch=self.arch), value)
+
+    def add_conv_kernel_size(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.CONV_KERNEL_SIZE.format(arch=self.arch), value)
+
+    def add_conv_group_size(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.CONV_GROUP_SIZE.format(arch=self.arch), value)
+
+    def add_selector_rank(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.SELECTOR_RANK.format(arch=self.arch), value)
+
+    def add_selector_top_k(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.SELECTOR_TOP_K.format(arch=self.arch), value)
 
     def add_expert_count(self, count: int) -> None:
         self.add_uint32(Keys.LLM.EXPERT_COUNT.format(arch=self.arch), count)
@@ -793,6 +902,12 @@ class GGUFWriter:
 
     def add_attention_indexer_top_k(self, top_k: int) -> None:
         self.add_uint32(Keys.Attention.INDEXER_TOP_K.format(arch=self.arch), top_k)
+
+    def add_attention_indexer_block_size(self, size: int) -> None:
+        self.add_uint32(Keys.Attention.INDEXER_BLOCK_SIZE.format(arch=self.arch), size)
+
+    def add_attention_indexer_local_blocks(self, blocks: int) -> None:
+        self.add_uint32(Keys.Attention.INDEXER_LOCAL_BLOCKS.format(arch=self.arch), blocks)
 
     def add_swin_norm(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SWIN_NORM.format(arch=self.arch), value)
@@ -881,6 +996,9 @@ class GGUFWriter:
     def add_rope_dimension_count(self, count: int) -> None:
         self.add_uint32(Keys.Rope.DIMENSION_COUNT.format(arch=self.arch), count)
 
+    def add_rope_dimension_count_swa(self, count: int) -> None:
+        self.add_uint32(Keys.Rope.DIMENSION_COUNT_SWA.format(arch=self.arch), count)
+
     def add_rope_dimension_sections(self, dims: Sequence[int]) -> None:
         self.add_array(Keys.Rope.DIMENSION_SECTIONS.format(arch=self.arch), dims)
 
@@ -935,8 +1053,45 @@ class GGUFWriter:
     def add_ssm_group_count(self, value: int) -> None:
         self.add_uint32(Keys.SSM.GROUP_COUNT.format(arch=self.arch), value)
 
+    def add_ssm_output_gate_silu(self, value: bool) -> None:
+        self.add_bool(Keys.SSM.OUTPUT_GATE_SILU.format(arch=self.arch), value)
+
     def add_ssm_dt_b_c_rms(self, value: bool) -> None:
         self.add_bool(Keys.SSM.DT_B_C_RMS.format(arch=self.arch), value)
+
+    def add_kda_head_dim(self, value: int) -> None:
+        self.add_uint32(f"{self.arch}.kda.head_dim", value)
+
+    def add_kda_gate_lower_bound(self, value: float) -> None:
+        self.add_float32(f"{self.arch}.kda.gate_lower_bound", value)
+
+    def add_latent_norm_rms_eps(self, value: float) -> None:
+        self.add_float32(f"{self.arch}.attention.latent_norm_rms_epsilon", value)
+
+    def add_activation_situ_beta(self, value: float) -> None:
+        self.add_float32(f"{self.arch}.activation.situ_beta", value)
+
+    def add_activation_situ_linear_beta(self, value: float) -> None:
+        self.add_float32(f"{self.arch}.activation.situ_linear_beta", value)
+
+    def add_hyper_connection_count(self, value: int) -> None:
+        self.add_uint32(f"{self.arch}.hyper_connection.count", value)
+
+    def add_hyper_connection_epsilon(self, value: float) -> None:
+        self.add_float32(f"{self.arch}.hyper_connection.epsilon", value)
+
+    def add_hyper_connection_sinkhorn_iterations(self, value: int) -> None:
+        self.add_uint32(f"{self.arch}.hyper_connection.sinkhorn_iterations", value)
+
+    def add_hyper_connection_magnitude(self, value: float) -> None:
+        self.add_float32(f"{self.arch}.hyper_connection.magnitude", value)
+
+    def add_reasoning_effort(self, layers: Sequence[int], names: Sequence[str], alpha: Sequence[float],
+                             default: str) -> None:
+        self.add_array(f"{self.arch}.reasoning_effort.layers", layers)
+        self.add_array(f"{self.arch}.reasoning_effort.names", names)
+        self.add_array(f"{self.arch}.reasoning_effort.alpha", alpha)
+        self.add_string(f"{self.arch}.reasoning_effort.default", default)
 
     def add_tokenizer_model(self, model: str) -> None:
         self.add_string(Keys.Tokenizer.MODEL, model)

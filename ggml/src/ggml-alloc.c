@@ -1,6 +1,9 @@
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
+#ifdef GGML_NUMA_SHARD
+#include "ggml-numa-impl.h"
+#endif
 #include "ggml-impl.h"
 #include <assert.h>
 #include <limits.h>
@@ -54,7 +57,11 @@ static bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_UNARY:
         case GGML_OP_ROPE:
         case GGML_OP_RMS_NORM:
+        case GGML_OP_NORM:
         case GGML_OP_SOFT_MAX:
+        case GGML_OP_SOFTCAP:
+        case GGML_OP_FUSED_MUL_UNARY:
+        case GGML_OP_FUSED_RMS_NORM:
             return true;
 
         default:
@@ -772,9 +779,21 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
             galloc->buffers[i] = ggml_backend_buft_alloc_buffer(galloc->bufts[i], new_size);
             if (galloc->buffers[i] == NULL) {
                 fprintf(stderr, "%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                // Invalidate the cached allocation so the next alloc_graph() does not
+                // try to place tensors into the missing buffer.
+                galloc->n_nodes = 0;
+                galloc->n_leafs = 0;
                 return false;
             }
             ggml_backend_buffer_set_usage(galloc->buffers[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+#ifdef GGML_NUMA_SHARD
+            if (ggml_backend_buffer_is_host(galloc->buffers[i])) {
+                // --numa shard: both nodes' threads use compute buffers, so a 2 MiB page placed by its first
+                // toucher would serve both nodes (prefill measured 6-10% slower); 4 KiB pages are placed per part
+                ggml_numa_advise_huge_pages(ggml_backend_buffer_get_base(galloc->buffers[i]),
+                        ggml_backend_buffer_get_size(galloc->buffers[i]), false);
+            }
+#endif
         }
     }
 

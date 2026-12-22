@@ -63,7 +63,7 @@ export function trim_repeat_garbage_at_end(sIn, maxSubL=10, maxMatchLenThreshold
 
 
 /**
- * Simple minded logic to help remove repeating garbage at end of the string, till it cant.
+ * Simple minded logic to help remove repeating garbage at end of the string, till it can't.
  * If its not able to trim, then it will try to skip a char at end and then trim, a few times.
  * This ensures that even if there are multiple runs of garbage with different patterns, the
  * logic still tries to munch through them.
@@ -105,8 +105,8 @@ export function trim_repeat_garbage_at_end_loop(sIn, maxSubL, maxMatchLenThresho
  * end or not. This allows to filter garbage at the end, including even if there are certain
  * kind of small variations in the repeated text wrt position of seen chars.
  *
- * Allow the garbage to contain upto maxUniq chars, but at the same time ensure that
- * a given type of char ie numerals or alphabets or other types dont cross the specified
+ * Allow the garbage to contain up to maxUniq chars, but at the same time ensure that
+ * a given type of char ie numerals or alphabets or other types don't cross the specified
  * maxType limit. This allows intermixed text garbage to be identified and trimmed.
  *
  * ALERT: This is not perfect and only provides a rough garbage identification logic.

@@ -1,6 +1,8 @@
 #include "server-task.h"
 #include "server-chat.h"
 
+#include <cmath>
+
 json result_timings::to_json() const {
     json base = {
         {"prompt_n",               prompt_n},
@@ -360,17 +362,23 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp_partial() {
     return events;
 }
 
+static common_chat_msg final_chat_message(const server_task_result_cmpl_final & result) {
+    const auto & parsed = result.oaicompat_msg;
+    if (!parsed.empty() ||
+            result.oaicompat_chat_format == COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER) {
+        return parsed;
+    }
+
+    common_chat_msg msg;
+    msg.role = "assistant";
+    msg.content = result.content;
+    return msg;
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_chat_final() {
     std::string finish_reason = "length";
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    }
-    else {
-        msg.role = "assistant";
-        msg.content = content;
-    }
-    if (stop) {
+    auto msg = final_chat_message(*this);
+    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
@@ -412,8 +420,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_final() {
 json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     std::time_t t = std::time(0);
     std::string finish_reason = "length";
-    if (stop) {
-        //if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
         finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
@@ -471,14 +478,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat_resp_final() {
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    }
-    else {
-        msg.role = "assistant";
-        msg.content = content;
-    }
+    auto msg = final_chat_message(*this);
 
     std::vector<json> output;
 
@@ -662,14 +662,7 @@ json server_task_result_cmpl_final::to_json_anthropic_final() {
 
     json content_blocks = json::array();
 
-    common_chat_msg msg;
-    if (!oaicompat_msg.empty()) {
-        msg = oaicompat_msg;
-    }
-    else {
-        msg.role = "assistant";
-        msg.content = content;
-    }
+    auto msg = final_chat_message(*this);
 
     if (!msg.reasoning_content.empty()) {
         content_blocks.push_back({
@@ -1081,7 +1074,7 @@ size_t server_prompt_cache::n_tokens() const {
 
 }
 
-bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction) {
+bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& tokens_new, llama_context* ctx, int32_t id_slot, float min_reusable_fraction, bool use_lcp) {
     thinking_tokens think_tokens;
     for (auto it = states.begin(); it != states.end(); ++it) {
         think_tokens = it->think_tokens;
@@ -1094,7 +1087,7 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
         tokens_new_ex = tokens_new.get_tokens_exclude_think(ctx, think_tokens);
     }
     else {
-        prompt_tokens = std::move(prompt.tokens); 
+        prompt_tokens = prompt.tokens.clone();
         tokens_new_ex = tokens_new.clone();
     }
     const auto lcp_best = prompt_tokens.get_common_prefix(ctx, tokens_new_ex);
@@ -1103,6 +1096,20 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
     LLAMA_LOG_INFO(" - looking for better prompt, base f_keep = %.3f, sim = %.3f, n_keep = %d, n_discarded_prompt = %d\n", f_keep_best, sim_best, prompt.n_kept_prompt, prompt.n_discarded_prompt);
 
     auto it_best = states.end();
+    // LCP of the new prompt against the selected entry's tokens (updated together with it_best)
+    const auto lcp_best_raw = think_tokens.exclude ? prompt.tokens.get_common_prefix(ctx, tokens_new) : lcp_best;
+    size_t lcp_best_len = lcp_best_raw.first;
+    // Highest usable checkpoint <= lcp_best_len in the current best candidate
+    size_t best_ckpt_pos = 0;
+    if (use_lcp) {
+        for (const auto & ckpt : prompt.checkpoints) {
+            if ((size_t) ckpt.n_tokens <= lcp_best_raw.first && (size_t) ckpt.n_tokens > best_ckpt_pos) {
+                best_ckpt_pos = (size_t) ckpt.n_tokens;
+            }
+        }
+    }
+    // token count of the selected entry (slot prompt initially), used for the "prefer shorter" tie-breaker
+    size_t best_tokens_size = prompt_tokens.size();
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
@@ -1111,18 +1118,61 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             tokens = it->tokens.get_tokens_exclude_think(ctx, think_tokens);
         }
         else {
-            tokens = std::move(it->tokens);
+            tokens = it->tokens.clone();
         }
         const auto lcp_cur = tokens.get_common_prefix(ctx, tokens_new_ex);
         const float f_keep_cur = float(lcp_cur.first) / tokens.size();
-        if (f_keep_cur < min_reusable_fraction) {
+        const auto lcp_cur_raw = think_tokens.exclude ? it->tokens.get_common_prefix(ctx, tokens_new) : lcp_cur;
+
+        size_t cur_ckpt_pos = 0;
+        if (use_lcp) {
+            for (const auto & ckpt : it->checkpoints) {
+                if ((size_t) ckpt.n_tokens <= lcp_cur_raw.first && (size_t) ckpt.n_tokens > cur_ckpt_pos) {
+                    cur_ckpt_pos = (size_t) ckpt.n_tokens;
+                }
+            }
+        }
+        const bool matches_ckpt_root = use_lcp && (cur_ckpt_pos > 0);
+        if (f_keep_cur < min_reusable_fraction && !matches_ckpt_root) {
             continue;
         }
-        const float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
-        if (sim_best < sim_cur) {
+        float sim_cur = tokens.get_tokens_similarity(ctx, tokens_new_ex, it->n_kept_prompt, it->n_discarded_prompt);
+        if (matches_ckpt_root) {
+            // Boost score by matched prefix fraction in new prompt so long cached subagents (e.g. 85k) still match via pinned root checkpoint.
+            // The boost must not beat the current best match (e.g. the slot's own base match), otherwise long entries win over a good prompt already restored.
+            const float new_prefix_frac = float(lcp_cur_raw.first) / std::max<size_t>(1, tokens_new.size());
+            sim_cur = std::max(sim_cur, std::min(new_prefix_frac, sim_best));
+        }
+
+        bool is_better = false;
+        if (use_lcp) {
+            if ((cur_ckpt_pos > 0) != (best_ckpt_pos > 0)) {
+                is_better = (cur_ckpt_pos > 0);
+            } else {
+                const bool sim_close = std::fabs(sim_cur - sim_best) < 0.01f;
+                if (sim_cur > sim_best + 0.01f) {
+                    is_better = true;
+                } else if (sim_close) {
+                    if (lcp_cur_raw.first != lcp_best_len) {
+                        is_better = lcp_cur_raw.first > lcp_best_len;
+                    } else if (cur_ckpt_pos != best_ckpt_pos) {
+                        is_better = cur_ckpt_pos > best_ckpt_pos;
+                    } else {
+                        is_better = tokens.size() < best_tokens_size;
+                    }
+                }
+            }
+        } else {
+            is_better = (sim_best < sim_cur);
+        }
+
+        if (is_better) {
             f_keep_best = f_keep_cur;
             sim_best = sim_cur;
             it_best = it;
+            lcp_best_len = lcp_cur_raw.first;
+            best_ckpt_pos = cur_ckpt_pos;
+            best_tokens_size = tokens.size();
         }
     }
 
@@ -1135,12 +1185,27 @@ bool server_prompt_cache::load(server_prompt& prompt, const server_tokens& token
             return false;
         }
 
-        it_best->data.clear();
-        it_best->data.shrink_to_fit();
+        if (use_lcp && f_keep_best < min_reusable_fraction && !it_best->checkpoints.empty()) {
+            prompt.tokens = it_best->tokens.clone();
+            prompt.think_tokens = it_best->think_tokens;
+            prompt.n_kept_prompt = it_best->n_kept_prompt;
+            prompt.n_discarded_prompt = it_best->n_discarded_prompt;
+            prompt.data.clear();
+            prompt.checkpoints.clear();
+            for (const auto & ckpt : it_best->checkpoints) {
+                // copy only checkpoints covered by the LCP between the selected entry and the new prompt
+                if ((size_t) ckpt.n_tokens <= lcp_best_len) {
+                    prompt.checkpoints.push_back(ckpt);
+                }
+            }
+        } else {
+            it_best->data.clear();
+            it_best->data.shrink_to_fit();
 
-        prompt = std::move(*it_best);
+            prompt = std::move(*it_best);
 
-        states.erase(it_best);
+            states.erase(it_best);
+        }
     }
 
     return true;
@@ -1212,6 +1277,23 @@ void server_prompt_cache::update() {
             LLAMA_LOG_INFO(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 
             states.pop_front();
+        }
+
+        // Trim checkpoints when the remaining state exceeds the limit. Keep the
+        // prompt-end checkpoint while another checkpoint can be evicted instead.
+        for (auto& state : states) {
+            while (size() > limit_size && !state.checkpoints.empty()) {
+                auto it = state.checkpoints.begin();
+                if (it->prompt_end && std::next(it) != state.checkpoints.end()) {
+                    ++it;
+                }
+                LLAMA_LOG_INFO(" - cache size limit reached, dropping a checkpoint (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+                if (!it->spill_path.empty()) {
+                    remove(it->spill_path.c_str());
+                }
+                state.checkpoints.erase(it);
+            }
         }
     }
 

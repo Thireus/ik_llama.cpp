@@ -2,6 +2,7 @@
 #include "dequantize.cuh"
 #include "graph.cuh"
 #include "cpy-utils.cuh"
+#include "convert.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
@@ -519,6 +520,46 @@ static void transpose_q8_0(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 }
 
 
+// A strided copy whose contiguous prefix covers whole rows is just a 2-D block copy, which the
+// copy engine does far cheaper than the scalar kernel (per element index arithmetic). The same
+// cont() of a strided view therefore costs ~4x less. Ported from mainline.
+static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
+        size_t & width, size_t & height, size_t & spitch, size_t & dpitch) {
+    // a reshaped copy maps elements by flat order, which the prefix walk below does not handle
+    if (src0->type != src1->type || !ggml_are_same_shape(src0, src1)) {
+        return false;
+    }
+
+    // grow the contiguous prefix block shared by both tensors
+    size_t block_nb = ggml_element_size(src0);
+    int d = 0;
+    for (; d < GGML_MAX_DIMS; ++d) {
+        if (src0->nb[d] != block_nb || src1->nb[d] != block_nb) {
+            break;
+        }
+        block_nb *= src0->ne[d];
+    }
+
+    // d == 0: nothing contiguous; d == GGML_MAX_DIMS: fully contiguous (handled by memcpy)
+    if (d == 0 || d == GGML_MAX_DIMS) {
+        return false;
+    }
+
+    // dim d carries the rows; everything above it must be a single element
+    for (int i = d + 1; i < GGML_MAX_DIMS; ++i) {
+        if (src0->ne[i] != 1) {
+            return false;
+        }
+    }
+
+    width  = block_nb;
+    height = src0->ne[d];
+    spitch = src0->nb[d];
+    dpitch = src1->nb[d];
+
+    return spitch >= width && dpitch >= width;
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1, bool disable_indirection_for_this_node) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
@@ -552,6 +593,9 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
     bool fast_cpy = ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_are_same_shape(src0, src1);
 
+    // 2-D memcpy candidate (see ggml_cuda_cpy_as_memcpy_2d)
+    size_t mc_width = 0, mc_height = 0, mc_spitch = 0, mc_dpitch = 0;
+
     char ** dest_ptrs_d = nullptr;
     int graph_cpynode_index = -1;
 #if defined(GGML_CUDA_USE_GRAPHS) || defined(GGML_HIP_GRAPHS) || defined(GGML_MUSA_GRAPHS)
@@ -576,6 +620,14 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
             }
         }
+    } else if ((src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128) && src1->type == GGML_TYPE_F32) {
+        ggml_get_to_fp32_cuda(src0->type)(src0_ddc, (float *)src1_ddc, ggml_nrows(src0), ne00, main_stream);
+    } else if (dest_ptrs_d == nullptr &&
+               ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
+        // The graph indirection writes the destination through a device-side pointer table, which
+        // a memcpy cannot do - only take this path when the plain destination is valid.
+        CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch, mc_width, mc_height,
+                                     cudaMemcpyDeviceToDevice, main_stream));
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
         if (fast_cpy) {
             ggml_cpy_flt_contiguous_cuda<float, float>(src0_ddc, src1_ddc, ne, main_stream, dest_ptrs_d, graph_cpynode_index);
@@ -677,8 +729,30 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
 }
 
+static __global__ void k_faster_dup(int nelem, int ne0, size_t nb01, const float * __restrict__ src, float * __restrict__ dst) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= nelem) {
+        return;
+    }
+    int row = i / ne0;
+    int j   = i % ne0;
+    dst[i] = src[row*nb01 + j];
+}
+
 void ggml_cuda_dup(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
+    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(dst) && !ggml_is_contiguous(src0) &&
+        ggml_are_same_shape(src0, dst) &&
+        src0->ne[2]*src0->ne[3] == 1 && src0->ne[1] > 1 && src0->nb[0] == sizeof(float)) {
+        auto nelem = ggml_nelements(src0);
+        if (nelem <= INT32_MAX) {
+            constexpr int k_block_size = 256;
+            int nblocks = (nelem + k_block_size - 1)/k_block_size;
+            k_faster_dup<<<nblocks, k_block_size, 0, ctx.stream()>>>(nelem, src0->ne[0], src0->nb[1]/sizeof(float), (const float *)src0->data, (float *)dst->data);
+            return;
+        }
+    }
     bool disable_indirection = true;
     ggml_cuda_cpy(ctx, src0, dst, disable_indirection);
 }
@@ -693,6 +767,8 @@ void* ggml_cuda_cpy_fn(const ggml_tensor * src0, ggml_tensor * src1) {
         } else {
             return nullptr;
         }
+    } else if (src0->type == GGML_TYPE_F8_E4M3_KS || src0->type == GGML_TYPE_F8_E4M3_B128) {
+        return nullptr;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
         return fast_cpy ? (void *)cpy_flt_contiguous<float, float> : (void*) cpy_flt<cpy_1_flt<float, float>>;
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_BF16) {

@@ -2,7 +2,6 @@
 #include "ggml.h"
 #include "solve_tri.cuh"
 #include "ggml-cuda.h"
-#include <cublas_v2.h>
 #include <cstdio>
 
 #define MAX_N_FAST 64
@@ -712,8 +711,7 @@ static void solve_tri_f32_cublas(
     }
 
     // Get cuBLAS handle and set stream
-    cublasHandle_t handle = ctx.cublas_handle();
-    cublasSetStream(handle, stream);
+    cublasHandle_t handle = ctx.cublas_handle(ctx.device, stream);
 
     // Save current math mode and set to default for accuracy
     // (TF32 can cause numerical issues with triangular solves)

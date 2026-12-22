@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: MIT
 //
 
+#pragma once
+
 #include "common.cuh"
 
 #define CUDA_NEG_BLOCK_SIZE 256
@@ -55,6 +57,8 @@ void ggml_cuda_op_exp(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_op_scale_unary_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_sqrt_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_hardswish(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
@@ -88,6 +92,14 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 void ggml_swiglu_oai_cuda_f32(const float * x, const float * g, float * dst, const int64_t k, const int64_t n,
         const int64_t o0, const int64_t o1, const float alpha, const float limit, cudaStream_t stream);
 
+static __device__ __forceinline__ float situ_glu(float gate, float up, float beta, float beta_linear) {
+    const float g = beta*tanhf(gate/beta)/(1.0f + expf(-gate));
+    return g * (beta_linear > 0.0f ? beta_linear*tanhf(up/beta_linear) : up);
+}
+
+void ggml_situ_glu_cuda_f32(const float * gate, const float * up, float * dst, int64_t k, int64_t n,
+        int64_t o0, int64_t o1, float beta, float beta_linear, cudaStream_t stream);
+
 void ggml_cuda_op_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_unary_op op,
@@ -96,8 +108,8 @@ void ggml_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_unary_op op,
 void ggml_fused_mul_unary(ggml_backend_cuda_context & ctx, ggml_unary_op op,
         int64_t nelements,int64_t ne0,  const float * x, float * z, float limit = 0);
 
-void ggml_cuda_op_multi_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
-
 void ggml_cuda_fused_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_fused_mul_exp_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+bool ggml_cuda_op_scale_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

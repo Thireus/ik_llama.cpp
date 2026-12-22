@@ -13,6 +13,14 @@
 extern "C" {
 #endif
 
+struct iqk_exact_cols {
+    const float   * x;    size_t x_nb1;
+    const int32_t * cols;
+    const void    * vals; size_t vals_nb1;
+    int k, bf16;
+    size_t x_nb2;
+};
+
 IQK_API bool iqk_mul_mat(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -23,7 +31,7 @@ IQK_API bool iqk_mul_mat_4d(long Nx, long Ny, long ne00,
         long nb02, long nb03, long nb12, long nb13, long nb2, long nb3,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
-        float * C, long stride_C, int ith, int nth);
+        float * C, long stride_C, int ith, int nth, const struct iqk_exact_cols * aec);
 
 IQK_API bool iqk_mul_mat_moe(long Nx, long Ny, long ne00, int ne11,
         int typeA, const void * A, long strideA,
@@ -34,9 +42,17 @@ IQK_API bool iqk_moe_fused_up_gate(long Nx, long Ny, long ne00, int ne11, int un
         int typeA, const void * Aup, const void * Agate, long strideA,
         int typeB, const void * B, long strideB,
         const char * up_b, const char * gate_b,
-        float * C, long nb1, long nb2, const void * vrow_mapping, float limit, int ith, int nth);
+        float * C, long nb1, long nb2, const void * vrow_mapping, float limit,
+        float situ_beta, float situ_beta_linear, int ith, int nth,
+        const struct iqk_exact_cols * aec_up, const struct iqk_exact_cols * aec_gate);
 
 IQK_API int iqk_dequant_type(int type, int Ny);
+
+IQK_API void iqk_vec_dot_f8_e4m3_ks(int n, float * s, size_t bs, const void * x, size_t bx,
+        const void * y, size_t by, int nrc);
+IQK_API void iqk_vec_dot_f8_e4m3_b128(int n, float * s, size_t bs, const void * x, size_t bx,
+        const void * y, size_t by, int nrc);
+
 
 struct ggml_tensor;
 
@@ -68,7 +84,7 @@ IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float max_bias,
                             float         softcap,  // if > 0, a "soft-cap" operation is applied before softmax
                             float       * qkv,      // v*softmax(scale*(k*q))
                             void * work_buffer, barrier_t barrier, void * barrier_data,
-                            int ith, int nth, int n_swa, struct ggml_tensor * indexer);
+                            int ith, int nth, int n_swa, const struct ggml_tensor * dst);
 
 IQK_API void iqk_topk_moe(int n_experts, int n_experts_used, int nrows, const float * logits,
         float * weights, int32_t * ids, int ith, int nth);

@@ -4,77 +4,12 @@
 #include "speculative.h"
 #include "llama-vocab.h"
 
-#ifdef GGML_USE_CUDA
-#include "ggml-cuda.h"
-#endif
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#ifndef NOMINMAX
-#   define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <sys/resource.h>
-#endif
-
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
-
-static double get_rss_hwm_mib() {
-#ifdef _WIN32
-    return -1.0;
-#else
-    struct rusage usage;
-    if (getrusage(RUSAGE_SELF, &usage) != 0) {
-        return -1.0;
-    }
-#ifdef __APPLE__
-    return usage.ru_maxrss / (1024.0 * 1024.0);
-#else
-    return usage.ru_maxrss / 1024.0;
-#endif
-#endif
-}
-
-struct sweep_vram_tracker {
-    std::vector<size_t> baseline;
-
-    void start() {
-#ifdef GGML_USE_CUDA
-        const int count = ggml_backend_cuda_get_device_count();
-        baseline.resize(count);
-        for (int device = 0; device < count; ++device) {
-            size_t free;
-            size_t total;
-            ggml_backend_cuda_get_device_memory(device, &free, &total);
-            baseline[device] = free;
-        }
-#endif
-    }
-
-    double sample() {
-#ifdef GGML_USE_CUDA
-        if (baseline.empty()) {
-            return -1.0;
-        }
-        size_t used = 0;
-        for (int device = 0; device < (int) baseline.size(); ++device) {
-            size_t free;
-            size_t total;
-            ggml_backend_cuda_get_device_memory(device, &free, &total);
-            used += baseline[device] > free ? baseline[device] - free : 0;
-        }
-        return used / (1024.0 * 1024.0);
-#else
-        return -1.0;
-#endif
-    }
-};
 
 static std::string format_mib(double value, int precision, const char * missing) {
     if (value < 0.0) {
@@ -133,6 +68,7 @@ static void print_usage(int argc, char ** argv) {
     LOG_TEE("         --sweep-stride N         measure every Nth sweep row (default: 1)\n");
     LOG_TEE("         --sweep-memory           report RSS high-water and sampled VRAM delta\n");
     LOG_TEE("  -wb,   --warmup-batch           run a warmup batch before measurement\n");
+    LOG_TEE("  -f,    --file FNAME             feed the tokens of a text file instead of random tokens\n");
     LOG_TEE("         --output-format FORMAT    output format: table (default) or jsonl\n");
     LOG_TEE("\nexample usage:\n");
     LOG_TEE("\n    %s -m model.gguf -c 8192 -b 2048 -ub 512\n", argv[0]);
@@ -151,6 +87,15 @@ int main(int argc, char ** argv) {
     if (params.nrep < 1) params.nrep = 1;
     if (params.sweep_stride < 1) params.sweep_stride = 1;
 
+    const bool use_text = !params.prompt_file.empty() && !params.prompt_is_binary;
+    if (use_text && params.prompt.empty()) {
+        fprintf(stderr, "%s: error: %s is empty\n", __func__, params.prompt_file.c_str());
+        return 1;
+    }
+    if (!use_text && !params.prompt.empty()) {
+        fprintf(stderr, "%s: warning: -p and -bf are ignored, use -f to supply a text\n", __func__);
+    }
+
     if (params.minilog) {
         llama_log_set(llama_selective_log_callback, nullptr);
     }
@@ -160,7 +105,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-    sweep_vram_tracker vram_tracker;
+    common_vram_tracker vram_tracker;
     if (params.sweep_memory) {
         vram_tracker.start();
     }
@@ -175,10 +120,25 @@ int main(int argc, char ** argv) {
         fprintf(stderr , "%s: error: unable to load model\n" , __func__);
         return 1;
     }
+    fp8_auto_warning(model, model_params.fp8_precision);
 
     llama_context_params ctx_params = common_context_params_to_llama(params);
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
+    if (ctx == NULL) {
+        // Retry with smaller batch sizes so the compute buffers need less GPU memory.
+        for (int attempt = 0; attempt < 4 && ctx == NULL; ++attempt) {
+            if (params.n_batch <= 1 && params.n_ubatch <= 1) {
+                break;
+            }
+            params.n_batch  = std::max(1, params.n_batch  / 2);
+            params.n_ubatch = std::max(1, params.n_ubatch / 2);
+            fprintf(stderr, "%s: context creation failed, retrying with n_batch=%d n_ubatch=%d\n",
+                    __func__, params.n_batch, params.n_ubatch);
+            ctx_params = common_context_params_to_llama(params);
+            ctx = llama_init_from_model(model, ctx_params);
+        }
+    }
 
     if (ctx == NULL) {
         fprintf(stderr , "%s: error: failed to create the llama_context\n" , __func__);
@@ -198,8 +158,8 @@ int main(int argc, char ** argv) {
 
     // decode in batches of ctx_params.n_batch tokens
     auto decode_helper = [](llama_context * ctx, llama_batch & batch, int32_t n_batch) {
-        for (int32_t i = 0; i < (int32_t) batch.n_tokens; i += n_batch) {
-            const int32_t n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
+        for (int32_t i = 0; i < (int32_t) batch.n_tokens; ) {
+            int32_t n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
 
             llama_batch batch_view = {
                 n_tokens,
@@ -211,13 +171,21 @@ int main(int argc, char ** argv) {
                 batch.logits   + i,
             };
 
-            const int ret = llama_decode(ctx, batch_view);
+            int ret = llama_decode(ctx, batch_view);
+            for (int attempt = 0; ret > 0 && attempt < 4; ++attempt) {
+                LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d; retrying with smaller batch\n", n_batch, ret);
+                n_batch = std::max(1, n_batch / 2);
+                n_tokens = std::min(n_batch, (int32_t) (batch.n_tokens - i));
+                batch_view.n_tokens = n_tokens;
+                ret = llama_decode(ctx, batch_view);
+            }
             if (ret != 0) {
                 LOG_TEE("failed to decode the batch, n_batch = %d, ret = %d\n", n_batch, ret);
                 return false;
             }
 
             llama_synchronize(ctx);
+            i += n_tokens;
         }
 
         return true;
@@ -225,6 +193,22 @@ int main(int argc, char ** argv) {
 
     const unsigned int pp = params.n_ubatch;
     const unsigned int tg = params.n_predict > 0 ? params.n_predict : params.n_ubatch / 4;
+
+    std::vector<llama_token> text;
+    if (use_text) {
+        text = common_tokenize(ctx, params.prompt, true);
+        const unsigned int n_text = text.size();
+        unsigned int n_end = 0;
+        for (unsigned int n_kv = 0, i_loop = 0; n_kv < n_kv_max; n_kv += pp, ++i_loop) {
+            n_end = std::max(n_end, n_kv + std::max(pp, i_loop % params.sweep_stride == 0 ? tg : 0u));
+        }
+        if (n_end > n_text) {
+            LOG_TEE("%s: n_text = %u tokens from %s, repeats from position %u\n", __func__, n_text, params.prompt_file.c_str(), n_text);
+        } else {
+            LOG_TEE("%s: n_text = %u tokens from %s\n", __func__, n_text, params.prompt_file.c_str());
+        }
+    }
+    const std::string text_json = use_text ? ", \"n_text\": " + std::to_string(text.size()) : "";
 
     if (!params.sweep_bench_output_jsonl) {
         LOG_TEE("\n");
@@ -245,7 +229,7 @@ int main(int argc, char ** argv) {
         common_batch_clear(batch);
 
         for (unsigned int i = 0; i < pp; ++i) {
-            common_batch_add(batch, std::rand() % n_vocab, n_kv + i, { 0 }, false);
+            common_batch_add(batch, use_text ? text[(n_kv + i) % text.size()] : std::rand() % n_vocab, n_kv + i, { 0 }, false);
         }
         batch.logits[batch.n_tokens - 1] = true;
 
@@ -256,10 +240,12 @@ int main(int argc, char ** argv) {
     if (params.warmup) {
         common_batch_add(batch, bos, 0, { 0 }, false);
 
+        llama_set_warmup(ctx, true);
         if (!decode_helper(ctx, batch, ctx_params.n_batch)) {
             LOG_TEE("%s: llama_decode() failed\n", __func__);
             return 1;
         }
+        llama_set_warmup(ctx, false);
     }
     if (params.batch_warmup) {
         // clean up KV cache after generation
@@ -269,7 +255,7 @@ int main(int argc, char ** argv) {
         common_batch_clear(batch);
 
         for (unsigned int i = 0; i < params.n_ubatch; ++i) {
-            common_batch_add(batch, std::rand() % n_vocab, i, { 0 }, false);
+            common_batch_add(batch, use_text ? text[i % text.size()] : std::rand() % n_vocab, i, { 0 }, false);
         }
 
         if (!decode_helper(ctx, batch, ctx_params.n_ubatch)) {
@@ -325,7 +311,7 @@ int main(int argc, char ** argv) {
 
                 for (unsigned int i = 0; i < tg; ++i) {
                     common_batch_clear(batch);
-                    common_batch_add(batch, std::rand() % n_vocab, n_kv + i, { 0 }, true);
+                    common_batch_add(batch, use_text ? text[(n_kv + i) % text.size()] : std::rand() % n_vocab, n_kv + i, { 0 }, true);
 
                     if (!decode_helper(ctx, batch, ctx_params.n_batch)) {
                         LOG_TEE("%s: llama_decode() failed\n", __func__);
@@ -404,7 +390,7 @@ int main(int argc, char ** argv) {
         double rss_hwm_mib    = -1.0;
         double vram_delta_mib = -1.0;
         if (params.sweep_memory) {
-            rss_hwm_mib    = get_rss_hwm_mib();
+            rss_hwm_mib    = common_rss_hwm_mib();
             vram_delta_mib = vram_tracker.sample();
         }
 
@@ -414,16 +400,16 @@ int main(int argc, char ** argv) {
                 const std::string vram_json = format_mib(vram_delta_mib, 3, "null");
                 LOG_TEE(
                     "{\"n_kv_max\": %d, \"n_batch\": %d, \"n_ubatch\": %d, \"flash_attn\": %d, \"n_gpu_layers\": %d, \"n_threads\": %u, \"n_threads_batch\": %u, "
-                    "\"pp\": %d, \"tg\": %d, \"n_kv\": %d, \"t_pp\": %f, \"speed_pp\": %f, \"t_tg\": %f, \"speed_tg\": %f, \"rss_hwm_mib\": %s, \"vram_delta_mib\": %s }\n",
+                    "\"pp\": %d, \"tg\": %d, \"n_kv\": %d, \"t_pp\": %f, \"speed_pp\": %f, \"t_tg\": %f, \"speed_tg\": %f, \"rss_hwm_mib\": %s, \"vram_delta_mib\": %s%s }\n",
                     n_kv_max, params.n_batch, params.n_ubatch, params.flash_attn, params.n_gpu_layers, ctx_params.n_threads, ctx_params.n_threads_batch,
-                    pp, tg, n_kv, t_pp, speed_pp, t_tg, speed_tg, rss_json.c_str(), vram_json.c_str()
+                    pp, tg, n_kv, t_pp, speed_pp, t_tg, speed_tg, rss_json.c_str(), vram_json.c_str(), text_json.c_str()
                 );
             } else {
                 LOG_TEE(
                     "{\"n_kv_max\": %d, \"n_batch\": %d, \"n_ubatch\": %d, \"flash_attn\": %d, \"n_gpu_layers\": %d, \"n_threads\": %u, \"n_threads_batch\": %u, "
-                    "\"pp\": %d, \"tg\": %d, \"n_kv\": %d, \"t_pp\": %f, \"speed_pp\": %f, \"t_tg\": %f, \"speed_tg\": %f }\n",
+                    "\"pp\": %d, \"tg\": %d, \"n_kv\": %d, \"t_pp\": %f, \"speed_pp\": %f, \"t_tg\": %f, \"speed_tg\": %f%s }\n",
                     n_kv_max, params.n_batch, params.n_ubatch, params.flash_attn, params.n_gpu_layers, ctx_params.n_threads, ctx_params.n_threads_batch,
-                    pp, tg, n_kv, t_pp, speed_pp, t_tg, speed_tg
+                    pp, tg, n_kv, t_pp, speed_pp, t_tg, speed_tg, text_json.c_str()
                 );
             }
         } else {

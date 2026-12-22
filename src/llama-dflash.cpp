@@ -57,11 +57,20 @@ static ggml_backend_t llama_backend_for_tensor(const llama_context & lctx, const
     return nullptr;
 }
 
+static void clear_dflash_kv_graph(llama_context & lctx) {
+    lctx.dflash.kv.cache_graph = nullptr;
+    lctx.dflash.kv.cache_graph_rows = 0;
+    lctx.dflash.kv.cache_graph_write_pos = 0;
+    lctx.dflash.kv.cache_input_target_features = nullptr;
+    lctx.dflash.kv.cache_input_pos_ctx = nullptr;
+    lctx.dflash.kv.cache_input_rows = nullptr;
+}
+
 bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
     const int32_t target_cross_ctx = std::max<int32_t>(1, cross_ctx);
     const int32_t target_token_capacity = std::max<int32_t>(
-            1,
-            std::max<int32_t>((int32_t) model.hparams.dflash_block_size, (int32_t) cparams.n_ubatch));
+            std::max<int32_t>(1, (int32_t) model.hparams.dflash_block_size),
+            cparams.dflash_query_capacity);
     const int32_t target_cache_n_kv_total = GGML_PAD(target_cross_ctx + target_token_capacity, (int32_t) llama_kv_cache::get_padding(cparams.flash_attn));
     const ggml_type target_cache_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
     const int32_t n_layer = model.hparams.n_layer;
@@ -89,9 +98,6 @@ bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
             ggml_backend_sched_free(dflash.kv.cache_sched);
             dflash.kv.cache_sched = nullptr;
         }
-        dflash.kv.cache_graph = nullptr;
-        dflash.kv.cache_graph_rows = 0;
-        dflash.kv.cache_graph_write_pos = 0;
     }
 
     ggml_init_params params = {
@@ -155,6 +161,25 @@ bool llama_context::ensure_dflash_kv_cache_tensors(int32_t cross_ctx) {
 
     llama_reset_dflash_kv_cache_state(this);
 
+    size_t k_bytes = 0;
+    size_t v_bytes = 0;
+    for (size_t i = 0; i < dflash.kv.cache_bufs.size(); ++i) {
+        if (dflash.kv.cache_bufs[i] == nullptr) {
+            continue;
+        }
+        if ((i & 1) == 0) {
+            k_bytes += ggml_backend_buffer_get_size(dflash.kv.cache_bufs[i]);
+        } else {
+            v_bytes += ggml_backend_buffer_get_size(dflash.kv.cache_bufs[i]);
+        }
+    }
+    LLAMA_LOG_INFO("%s: DFlash custom K/V cache bytes = %.2f MiB (K %.2f MiB, V %.2f MiB, cross_ctx %d, query_capacity %d, tail_capacity %d)\n",
+            __func__,
+            (double) (k_bytes + v_bytes) / (1024.0 * 1024.0),
+            (double) k_bytes / (1024.0 * 1024.0),
+            (double) v_bytes / (1024.0 * 1024.0),
+            target_cross_ctx, cparams.dflash_query_capacity, target_token_capacity);
+
     return true;
 }
 
@@ -177,12 +202,7 @@ void llama_context::free_dflash_kv_cache_tensors() {
     dflash.kv.cache_applied_window_version = 0;
     dflash.kv.cache_valid = false;
     dflash.kv.cache_view_valid = false;
-    dflash.kv.cache_graph = nullptr;
-    dflash.kv.cache_graph_rows = 0;
-    dflash.kv.cache_graph_write_pos = 0;
-    dflash.kv.cache_input_target_features = nullptr;
-    dflash.kv.cache_input_pos_ctx = nullptr;
-    dflash.kv.cache_input_rows = nullptr;
+    clear_dflash_kv_graph(*this);
     dflash.kv.kq_mask_tensor = nullptr;
     dflash.kv.kq_mask_swa_tensor = nullptr;
     dflash.kv.draft_tail_rows_tensor = nullptr;
@@ -200,7 +220,7 @@ void llama_context::free_dflash_kv_cache_tensors() {
     }
 }
 
-static void llama_graph_compute_sched(
+static ggml_status llama_graph_compute_sched(
         llama_context & lctx,
         ggml_backend_sched_t sched,
           ggml_cgraph * gf,
@@ -216,7 +236,7 @@ static void llama_graph_compute_sched(
         ggml_backend_cpu_set_abort_callback(lctx.backend_cpu, lctx.abort_callback, lctx.abort_callback_data);
     }
 
-    ggml_backend_sched_graph_compute_async(sched, gf);
+    return ggml_backend_sched_graph_compute_async(sched, gf);
 }
 
 static bool dflash_layer_has_attention_bias(const llama_layer & layer) {
@@ -374,23 +394,10 @@ static bool validate_dflash_graph_contract(const llama_context & lctx) {
     return true;
 }
 
-bool llama_prepare_dflash_graph_inputs(
-        struct llama_context & lctx,
-        uint32_t n_tokens) {
+bool llama_update_dflash_kv_cache(llama_context & lctx) {
     const int32_t cross_ctx = lctx.dflash.visible_cross_ctx > 0
             ? lctx.dflash.visible_cross_ctx
             : std::max<int32_t>(1, (int32_t) lctx.cparams.n_ctx - (int32_t) lctx.model.hparams.dflash_block_size);
-    const bool is_dsv4 = lctx.model.hparams.dflash_dsv4;
-    ggml_tensor * kq_mask = lctx.dflash.kv.kq_mask_tensor;
-    ggml_tensor * kq_mask_swa = lctx.dflash.kv.kq_mask_swa_tensor;
-
-    // An all-SWA draft has no full mask; an all-full draft has no SWA mask. Both masks share the
-    // same dimensions, so use whichever one is live to derive shape.
-    ggml_tensor * mask_dims = kq_mask != nullptr ? kq_mask : kq_mask_swa;
-    if (mask_dims == nullptr) {
-        LLAMA_LOG_ERROR("%s: DFlash graph inputs are not initialized\n", __func__);
-        return false;
-    }
 
     if (!validate_dflash_graph_contract(lctx)) {
         return false;
@@ -411,9 +418,6 @@ bool llama_prepare_dflash_graph_inputs(
     const int32_t append_rows_available = lctx.dflash.target.append_features_n_rows;
     const int32_t width = (int32_t) lctx.model.hparams.dflash_n_target_features;
     const int32_t graph_cross_ctx = (int32_t) lctx.dflash.kv.cache_pos.size();
-    const int32_t n_mask_tokens = (int32_t) mask_dims->ne[1];
-    const int32_t n_kv_total = (int32_t) mask_dims->ne[0];
-    ggml_tensor * draft_tail_rows = lctx.dflash.kv.draft_tail_rows_tensor;
 
     if (graph_cross_ctx != cross_ctx) {
         LLAMA_LOG_ERROR("%s: DFlash graph cross_ctx drift (graph=%d configured=%d)\n",
@@ -432,16 +436,6 @@ bool llama_prepare_dflash_graph_inputs(
         return false;
     }
 
-    if (n_kv_total < cross_ctx + (int32_t) n_tokens) {
-        LLAMA_LOG_ERROR("%s: invalid DFlash mask shape (n_kv_total=%d < cross_ctx+n_tokens=%d)\n",
-                __func__, n_kv_total, cross_ctx + (int32_t) n_tokens);
-        return false;
-    }
-    if (draft_tail_rows == nullptr || draft_tail_rows->type != GGML_TYPE_I32 || draft_tail_rows->ne[0] != (int64_t) n_tokens) {
-        LLAMA_LOG_ERROR("%s: DFlash draft tail row input is not initialized for n_tokens=%u\n", __func__, n_tokens);
-        return false;
-    }
-
     lctx.dflash.target.pos_ctx_data.resize((size_t) cross_ctx);
     std::fill(lctx.dflash.target.pos_ctx_data.begin(), lctx.dflash.target.pos_ctx_data.end(), 0);
     if (src_pos == nullptr || total_positions != (size_t) n_rows) {
@@ -450,7 +444,6 @@ bool llama_prepare_dflash_graph_inputs(
         return false;
     }
 
-    const llama_pos last_target_pos = src_pos[n_rows - 1];
     for (int32_t i = 1; i < n_rows; ++i) {
         if (src_pos[i] <= src_pos[i - 1]) {
             LLAMA_LOG_ERROR("%s: DFlash target positions are not strictly increasing (rows=%d first=%d last=%d)\n",
@@ -495,13 +488,11 @@ bool llama_prepare_dflash_graph_inputs(
             }
         }
 
+        clear_dflash_kv_graph(lctx);
         if (lctx.dflash.kv.cache_sched != nullptr) {
             ggml_backend_sched_free(lctx.dflash.kv.cache_sched);
             lctx.dflash.kv.cache_sched = nullptr;
         }
-        lctx.dflash.kv.cache_graph = nullptr;
-        lctx.dflash.kv.cache_graph_rows = 0;
-        lctx.dflash.kv.cache_graph_write_pos = 0;
 
         const int32_t saved_update_rows = lctx.dflash.kv.cache_update_rows;
         lctx.dflash.kv.cache_update_rows = cross_ctx;
@@ -550,16 +541,23 @@ bool llama_prepare_dflash_graph_inputs(
         if (can_reuse_kv_graph) {
             gf_kv = lctx.dflash.kv.cache_graph;
         } else {
+            clear_dflash_kv_graph(lctx);
             gf_kv = llm_build_context::llama_build_graph_dflash_kv_cache(lctx);
-            if (gf_kv == nullptr || lctx.dflash.kv.cache_input_target_features == nullptr ||
-                    lctx.dflash.kv.cache_input_pos_ctx == nullptr ||
-                    (lctx.model.hparams.dflash_dsv4 && lctx.dflash.kv.cache_input_rows == nullptr)) {
-                LLAMA_LOG_ERROR("%s: failed to build DFlash K/V cache graph\n", __func__);
+            const bool graph_inputs_ready = gf_kv != nullptr &&
+                    lctx.dflash.kv.cache_input_target_features != nullptr &&
+                    lctx.dflash.kv.cache_input_pos_ctx != nullptr &&
+                    (!lctx.model.hparams.dflash_dsv4 || lctx.dflash.kv.cache_input_rows != nullptr);
+            bool graph_allocated = false;
+            if (graph_inputs_ready) {
+                ggml_backend_sched_reset(lctx.dflash.kv.cache_sched);
+                graph_allocated = ggml_backend_sched_alloc_graph(lctx.dflash.kv.cache_sched, gf_kv);
+            }
+            if (!graph_inputs_ready || !graph_allocated) {
+                LLAMA_LOG_ERROR("%s: failed to build or allocate DFlash K/V cache graph (inputs_ready=%d allocated=%d)\n",
+                        __func__, graph_inputs_ready, graph_allocated);
+                clear_dflash_kv_graph(lctx);
                 return false;
             }
-
-            ggml_backend_sched_reset(lctx.dflash.kv.cache_sched);
-            ggml_backend_sched_alloc_graph(lctx.dflash.kv.cache_sched, gf_kv);
 
             lctx.dflash.kv.cache_graph = gf_kv;
             lctx.dflash.kv.cache_graph_rows = update_rows;
@@ -579,8 +577,9 @@ bool llama_prepare_dflash_graph_inputs(
         } else {
             ggml_backend_tensor_set(lctx.dflash.kv.cache_input_pos_ctx, update_pos, 0, ggml_nbytes(lctx.dflash.kv.cache_input_pos_ctx));
         }
+        std::vector<int32_t> update_rows_idx;
         if (lctx.model.hparams.dflash_dsv4) {
-            std::vector<int32_t> update_rows_idx((size_t) update_rows);
+            update_rows_idx.resize((size_t) update_rows);
             for (int32_t i = 0; i < update_rows; ++i) {
                 update_rows_idx[(size_t) i] = (cache_write_start + i) % cross_ctx;
             }
@@ -593,8 +592,16 @@ bool llama_prepare_dflash_graph_inputs(
                         ggml_nbytes(lctx.dflash.kv.cache_input_rows));
             }
         }
-        llama_graph_compute_sched(lctx, lctx.dflash.kv.cache_sched, gf_kv, lctx.cparams.n_threads);
+        const ggml_status compute_status = llama_graph_compute_sched(
+                lctx, lctx.dflash.kv.cache_sched, gf_kv, lctx.cparams.n_threads);
         ggml_backend_sched_synchronize(lctx.dflash.kv.cache_sched);
+        if (compute_status != GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_ERROR("%s: DFlash K/V cache graph failed (status=%d)\n",
+                    __func__, (int) compute_status);
+            llama_reset_dflash_kv_cache_state(&lctx);
+            clear_dflash_kv_graph(lctx);
+            return false;
+        }
 
         if ((int32_t) lctx.dflash.kv.cache_pos.size() != cross_ctx) {
             lctx.dflash.kv.cache_pos.assign((size_t) cross_ctx, 0);
@@ -629,6 +636,52 @@ bool llama_prepare_dflash_graph_inputs(
         }
     }
 
+    // The synchronized projection is the last reader of these borrowed feature spans.
+    lctx.dflash.target.features = nullptr;
+    lctx.dflash.target.features_n_floats = 0;
+    lctx.dflash.target.append_features = nullptr;
+    lctx.dflash.target.append_features_n_floats = 0;
+    lctx.dflash.target.append_features_n_rows = 0;
+
+    return true;
+}
+
+bool llama_prepare_dflash_graph_inputs(
+        struct llama_context & lctx,
+        uint32_t n_tokens) {
+    const int32_t cross_ctx = lctx.dflash.visible_cross_ctx > 0
+            ? lctx.dflash.visible_cross_ctx
+            : std::max<int32_t>(1, (int32_t) lctx.cparams.n_ctx - (int32_t) lctx.model.hparams.dflash_block_size);
+    ggml_tensor * kq_mask = lctx.dflash.kv.kq_mask_tensor;
+    ggml_tensor * kq_mask_swa = lctx.dflash.kv.kq_mask_swa_tensor;
+
+    // An all-SWA draft has no full mask, an all-full draft has no SWA mask. Both masks share the
+    // same dimensions so use whichever one is live to derive shape.
+    ggml_tensor * mask_dims = kq_mask != nullptr ? kq_mask : kq_mask_swa;
+    if (mask_dims == nullptr) {
+        LLAMA_LOG_ERROR("%s: DFlash graph inputs are not initialized\n", __func__);
+        return false;
+    }
+
+    const int32_t n_mask_tokens = (int32_t) mask_dims->ne[1];
+    const int32_t n_kv_total = (int32_t) mask_dims->ne[0];
+    ggml_tensor * draft_tail_rows = lctx.dflash.kv.draft_tail_rows_tensor;
+    if (n_kv_total < cross_ctx + (int32_t) n_tokens) {
+        LLAMA_LOG_ERROR("%s: invalid DFlash mask shape (n_kv_total=%d < cross_ctx+n_tokens=%d)\n",
+                __func__, n_kv_total, cross_ctx + (int32_t) n_tokens);
+        return false;
+    }
+    if (draft_tail_rows == nullptr || draft_tail_rows->type != GGML_TYPE_I32 || draft_tail_rows->ne[0] != (int64_t) n_tokens) {
+        LLAMA_LOG_ERROR("%s: DFlash draft tail row input is not initialized for n_tokens=%u\n", __func__, n_tokens);
+        return false;
+    }
+
+    if (!llama_update_dflash_kv_cache(lctx)) {
+        return false;
+    }
+
+    const int32_t n_rows = lctx.dflash.target.features_n_rows;
+    const llama_pos last_target_pos = lctx.dflash.target.positions[n_rows - 1];
     std::vector<int32_t> draft_tail_rows_data((size_t) n_tokens);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         draft_tail_rows_data[(size_t) i] = cross_ctx + (int32_t) i;
@@ -674,6 +727,7 @@ bool llama_prepare_dflash_graph_inputs(
         // keep in sync with the draft batch geometry: block starts one past
         // the newest committed feature row
         const int32_t draft_pos_base = (int32_t) last_target_pos + 1;
+        const bool bidir = lctx.model.hparams.dflash_block_bidir;
 
         if (kq_mask_swa->type == GGML_TYPE_F16) {
             const ggml_fp16_t h_inf = ggml_fp32_to_fp16(-INFINITY);
@@ -682,21 +736,26 @@ bool llama_prepare_dflash_graph_inputs(
             for (uint32_t j = 0; j < n_tokens; ++j) {
                 ggml_fp16_t * row = mask_swa_f16.data() + (size_t) j * (size_t) n_kv_total;
                 const int32_t q_pos = draft_pos_base + (int32_t) j;
+                // bidir blocks see one window anchored at the newest committed position; causal
+                // drafts slide it with the query row
+                const int32_t win_ref_pos = bidir ? draft_pos_base - 1 : q_pos;
 
                 for (int32_t k = 0; k < cross_ctx; ++k) {
                     if (!lctx.dflash.kv.cache_slot_valid[(size_t) k]) {
                         continue;
                     }
                     const int32_t k_pos = (int32_t) lctx.dflash.target.pos_ctx_data[(size_t) k];
-                    if (q_pos - k_pos < swa_window) {
+                    if (win_ref_pos - k_pos < swa_window) {
                         row[k] = h_zero;
                     }
                 }
 
                 for (int32_t k = cross_ctx; k < cross_ctx + (int32_t) n_tokens; ++k) {
                     const int32_t block_k = k - cross_ctx;
-                    // DSV4 Dspark rows see the complete current block, standard DFlash is causal.
-                    if ((is_dsv4 || block_k <= (int32_t) j) && ((int32_t) j - block_k) < swa_window) {
+                    // Follow the draft model's attention contract. DFlash2 proposal blocks are
+                    // non-causal unless the model metadata explicitly requests causal attention.
+                    if ((!lctx.cparams.causal_attn || block_k <= (int32_t) j || bidir) &&
+                            ((int32_t) j - block_k) < swa_window) {
                         row[k] = h_zero;
                     }
                 }
@@ -707,23 +766,26 @@ bool llama_prepare_dflash_graph_inputs(
             for (uint32_t j = 0; j < n_tokens; ++j) {
                 float * row = lctx.dflash.target.kq_mask_swa_data.data() + (size_t) j * (size_t) n_kv_total;
                 const int32_t q_pos = draft_pos_base + (int32_t) j;
+                // one window at the newest committed position for bidir, per-row sliding otherwise
+                const int32_t win_ref_pos = bidir ? draft_pos_base - 1 : q_pos;
 
                 for (int32_t k = 0; k < cross_ctx; ++k) {
                     if (!lctx.dflash.kv.cache_slot_valid[(size_t) k]) {
                         continue;
                     }
                     const int32_t k_pos = (int32_t) lctx.dflash.target.pos_ctx_data[(size_t) k];
-                    if (q_pos - k_pos < swa_window) {
+                    if (win_ref_pos - k_pos < swa_window) {
                         row[k] = 0.0f;
                     }
                 }
 
                 for (int32_t k = cross_ctx; k < cross_ctx + (int32_t) n_tokens; ++k) {
                     const int32_t block_k = k - cross_ctx;
-                    // intra-block draft tokens are contiguous from draft_pos_base, so the
-                    // SWA distance is (j - block_k); apply the same window bound as the
-                    // cross-context section above (causal AND within n_swa).
-                    if ((is_dsv4 || block_k <= (int32_t) j) && ((int32_t) j - block_k) < swa_window) {
+                    // Intra-block draft tokens are contiguous from draft_pos_base, so the
+                    // SWA distance is (j - block_k); apply the model's causal setting and
+                    // the same window bound as the cross-context section above.
+                    if ((!lctx.cparams.causal_attn || block_k <= (int32_t) j || bidir) &&
+                            ((int32_t) j - block_k) < swa_window) {
                         row[k] = 0.0f;
                     }
                 }

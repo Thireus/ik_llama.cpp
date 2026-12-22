@@ -8,9 +8,16 @@
 
 #include "iqk/iqk_quantize.h"
 
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
+
 #include <thread>
+#include <atomic>
 #include <regex>
 #include <mutex>
+#include <exception>
+#include <numeric>
 #include <fstream>
 #include <filesystem>
 
@@ -82,9 +89,6 @@ struct quantize_state_internal {
 
 std::pair<ggml_type, int> interleaved_properties(ggml_type type) {
     static std::unordered_map<ggml_type, std::pair<ggml_type, int>> k_map = {
-        { GGML_TYPE_Q4_0_4_4,    { GGML_TYPE_Q4_0, 4} },
-        { GGML_TYPE_Q4_0_4_8,    { GGML_TYPE_Q4_0, 4} },
-        { GGML_TYPE_Q4_0_8_8,    { GGML_TYPE_Q4_0, 8} },
         { GGML_TYPE_Q4_0_R8,     { GGML_TYPE_Q4_0, 8} },
         { GGML_TYPE_Q5_0_R4,     { GGML_TYPE_Q5_0, 4} },
         { GGML_TYPE_Q6_0_R4,     { GGML_TYPE_Q6_0, 4} },
@@ -108,15 +112,32 @@ std::pair<ggml_type, int> interleaved_properties(ggml_type type) {
         { GGML_TYPE_IQ3_K_R4,    { GGML_TYPE_IQ3_K, 4} },
         { GGML_TYPE_IQ4_K_R4,    { GGML_TYPE_IQ4_K, 4} },
         { GGML_TYPE_IQ4_KS_R4,   { GGML_TYPE_IQ4_KS, 4} },
+        { GGML_TYPE_IQ4_KS_R16,  { GGML_TYPE_IQ4_KS, 16} },
         { GGML_TYPE_IQ5_KS_R4,   { GGML_TYPE_IQ5_KS, 4} },
+        { GGML_TYPE_IQ5_KS_R16,  { GGML_TYPE_IQ5_KS, 16} },
         { GGML_TYPE_IQ5_K_R4,    { GGML_TYPE_IQ5_K, 4} },
         { GGML_TYPE_MXFP4_R8,    { GGML_TYPE_MXFP4, 8} },
+        { GGML_TYPE_PQ2_0_R8,    { GGML_TYPE_PQ2_0, 8} },
+        { GGML_TYPE_PTQ1_0_R8,   { GGML_TYPE_PTQ1_0, 8} },
         { GGML_TYPE_Q8_KV_R8,    { GGML_TYPE_Q8_KV, 8} },
+        { GGML_TYPE_Q2_0_R8,     { GGML_TYPE_Q2_0, 8} },
         { GGML_TYPE_Q8_K_R8,     { GGML_TYPE_Q8_0, 8} },
+        { GGML_TYPE_Q8_K_R16,    { GGML_TYPE_Q8_0, 16} },
         { GGML_TYPE_BF16_R16,    { GGML_TYPE_BF16, 16} },
+        { GGML_TYPE_IQ3_KS_R16,   { GGML_TYPE_IQ3_KT, 16} },
     };
     if (auto it = k_map.find(type); it != k_map.end()) return it->second;
     return {type, 1};
+}
+
+// The halves of a qwen4exp merged weight pair are loaded as row views, so they must not split an interleaved row group
+static bool splits_merged_pair(const llama_model & model, const std::string & name, ggml_type type) {
+    if (model.arch != LLM_ARCH_QWEN4EXP) return false;
+    int64_t rows_b = 0;
+    if      (name.find("_down_inject.weight")   != std::string::npos) rows_b = model.hparams.dsv4_hc_mult;
+    else if (name.find("attn_qkv_gate.weight")  != std::string::npos) rows_b = model.hparams.ssm_d_inner;
+    else if (name.find("ssm_beta_alpha.weight") != std::string::npos) rows_b = model.hparams.ssm_dt_rank;
+    return rows_b % interleaved_properties(type).second != 0;
 }
 
 static void llama_tensor_dequantize_internal(
@@ -219,7 +240,7 @@ static void llama_tensor_dequantize_internal(
     workers.clear();
 }
 
-static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny) {
+static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny, bool repack_is_forbidden) {
     bool convert_incompatible_tensor = false;
     if (new_type == GGML_TYPE_Q2_K    || new_type == GGML_TYPE_Q3_K    || new_type == GGML_TYPE_Q4_K   ||
         new_type == GGML_TYPE_Q5_K    || new_type == GGML_TYPE_Q6_K    || new_type == GGML_TYPE_IQ4_XS ||
@@ -236,9 +257,11 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny) {
         new_type == GGML_TYPE_IQ2_S_R4|| new_type == GGML_TYPE_IQ3_S_R4|| new_type == GGML_TYPE_IQ3_KS ||
         new_type == GGML_TYPE_IQ2_KT  || new_type == GGML_TYPE_IQ3_KT  || new_type == GGML_TYPE_IQ4_KT ||
         new_type == GGML_TYPE_IQ5_KS || new_type == GGML_TYPE_IQ5_KS_R4|| new_type == GGML_TYPE_IQ2_KL ||
-        new_type == GGML_TYPE_IQ1_KT) {
-        if (nx % QK_K != 0) {
-            LLAMA_LOG_WARN("\n\n%s : tensor cols %d x %d are not divisible by %d, required for %s", __func__, nx, ny, QK_K, ggml_type_name(new_type));
+        new_type == GGML_TYPE_IQ1_KT  || new_type == GGML_TYPE_IQ1_S_R4 ||
+        new_type == GGML_TYPE_IQ1_M_R4 || new_type == GGML_TYPE_NVFP4_KS || new_type == GGML_TYPE_IQ4_NT || new_type == GGML_TYPE_IQ3_NT) {
+        const int blck = ggml_row_blck_size(new_type);
+        if (nx % blck != 0) {
+            LLAMA_LOG_WARN("\n\n%s : tensor cols %d x %d are not divisible by %d, required for %s", __func__, nx, ny, blck, ggml_type_name(new_type));
             convert_incompatible_tensor = true;
         }
     }
@@ -247,10 +270,18 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny) {
             convert_incompatible_tensor = true;
         }
     }
+    if (new_type == GGML_TYPE_IQ3_KS_R16) {
+        if (nx % 32 != 0 || ny % 16 != 0) {
+            LLAMA_LOG_WARN("\n\n%s : tensor %d x %d is not compatible with %s (needs cols %% 32 == 0 and rows %% 16 == 0)", __func__, nx, ny, ggml_type_name(new_type));
+            convert_incompatible_tensor = true;
+        }
+    }
     if (convert_incompatible_tensor) {
         switch (new_type) {
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ1_M: new_type = GGML_TYPE_IQ1_KT; break;
             case GGML_TYPE_IQ2_XXS:
-            case GGML_TYPE_IQ2_XXS_R4:
+            case GGML_TYPE_IQ2_XXS_R4: new_type = GGML_TYPE_IQ2_KT; break;
             case GGML_TYPE_IQ2_XS:
             case GGML_TYPE_IQ2_XS_R4:
             case GGML_TYPE_IQ2_KS:
@@ -258,34 +289,39 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny) {
             case GGML_TYPE_IQ2_S_R4:
             case GGML_TYPE_IQ3_XXS:
             case GGML_TYPE_IQ3_XXS_R4:
-            case GGML_TYPE_IQ3_S:
-            case GGML_TYPE_IQ3_S_R4:
-            case GGML_TYPE_IQ1_S:
-            case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ1_S_R4:
+            case GGML_TYPE_IQ1_M_R4:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q2_K_R4:
-            case GGML_TYPE_Q3_K:
-            case GGML_TYPE_Q3_K_R4:
             case GGML_TYPE_IQ2_K:
             case GGML_TYPE_IQ2_K_R4:
             case GGML_TYPE_IQ2_KL:
+            case GGML_TYPE_IQ1_KT:
+            case GGML_TYPE_IQ2_KT: new_type = GGML_TYPE_IQ3_KT; break;
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ3_S_R4:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q3_K_R4:
             case GGML_TYPE_IQ3_KS:
+            case GGML_TYPE_IQ3_NT:
             case GGML_TYPE_IQ3_K:
-            case GGML_TYPE_IQ3_K_R4:
+            case GGML_TYPE_IQ3_KS_R16:
+            case GGML_TYPE_IQ3_K_R4: new_type = GGML_TYPE_IQ4_KT; break;
             case GGML_TYPE_IQ4_KSS:
+            case GGML_TYPE_IQ4_NT:
             case GGML_TYPE_IQ4_KS:
             case GGML_TYPE_IQ4_KS_R4:
+            case GGML_TYPE_IQ4_KS_R16:
             case GGML_TYPE_IQ4_XS_R8:
-            case GGML_TYPE_IQ1_KT:
-            case GGML_TYPE_IQ2_KT:
             case GGML_TYPE_IQ3_KT:
             case GGML_TYPE_IQ4_KT:
-            case GGML_TYPE_IQ4_XS: new_type = GGML_TYPE_IQ4_NL; break;
+            case GGML_TYPE_IQ4_XS: new_type = ny % 16 == 0 && !repack_is_forbidden ? GGML_TYPE_IQ4_KS_R16 : GGML_TYPE_IQ4_NL; break;
             case GGML_TYPE_IQ4_K:
             case GGML_TYPE_IQ4_K_R4:
             case GGML_TYPE_Q4_K_R4:
             case GGML_TYPE_IQ5_KS:
             case GGML_TYPE_IQ5_KS_R4:
+            case GGML_TYPE_IQ5_KS_R16:
             case GGML_TYPE_Q4_K:   new_type = GGML_TYPE_Q5_0;   break;
             case GGML_TYPE_IQ5_K:
             case GGML_TYPE_IQ5_K_R4:
@@ -295,11 +331,31 @@ static ggml_type change_type_if_necessary(ggml_type new_type, int nx, int ny) {
             case GGML_TYPE_Q6_K_R4:
             case GGML_TYPE_Q8_K_R8:
             case GGML_TYPE_Q6_K:   new_type = GGML_TYPE_Q8_0;   break;
+            case GGML_TYPE_NVFP4_KS: new_type = GGML_TYPE_MXFP4; break;
             default: throw std::runtime_error("\nUnsupported tensor size encountered\n");
+        }
+        if (nx % ggml_row_blck_size(new_type) != 0) {
+            new_type = GGML_TYPE_F16;
         }
         LLAMA_LOG_WARN(" - using fallback quantization %s\n", ggml_type_name(new_type));
     }
     return new_type;
+}
+
+static bool is_repack_forbidden(const std::string& name) {
+    static const std::vector<std::string> k_exact_matches = { {"token_embd.weight"}, {"per_layer_token_embd.weight"} };
+    static const std::vector<std::string> k_patterns = { {"engram_k.weight"}, {"engram_q.weight"}, {"engram_embd.weight"} };
+    for (auto & match : k_exact_matches) {
+        if (name == match) return true;
+    }
+    for (auto & match : k_patterns) {
+        if (auto pos = name.find(match); pos != std::string::npos) return true;
+    }
+    return false;
+}
+static bool is_repack_forbidden(const char * tensor_name) {
+    std::string name{tensor_name};
+    return is_repack_forbidden(name);
 }
 
 static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype) {
@@ -307,6 +363,27 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
 
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
+
+    // Reasoning-effort steering vectors stay F32 (they are added to the MoE output as-is).
+    if (name.find("ffn_effort_steer.weight") != std::string::npos) {
+        return GGML_TYPE_F32;
+    }
+
+    // Raon-1/Xing4.0: keep MLA latents at source precision for Q6_K/Q8_0.
+    if ((arch == LLM_ARCH_RAON1 || arch == LLM_ARCH_RAON1_NANO || arch == LLM_ARCH_XING4_0) &&
+            (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) &&
+            (name.find("attn_kv_a_mqa.weight") != std::string::npos ||
+             name.find("attn_k_b.weight")      != std::string::npos ||
+             name.find("attn_v_b.weight")      != std::string::npos)) {
+        return tensor->type;
+    }
+    // Raon-1 nano: keep hc_* and ssm_f_a/ssm_f_b at source precision.
+    if (arch == LLM_ARCH_RAON1_NANO &&
+            (name.find("hc_")            != std::string::npos ||
+             name.find("ssm_f_a.weight") != std::string::npos ||
+             name.find("ssm_f_b.weight") != std::string::npos)) {
+        return tensor->type;
+    }
     const auto       tn = LLM_TN(arch);
 
     auto use_more_bits = [](int i_layer, int n_layers) -> bool {
@@ -354,9 +431,12 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
         return std::make_pair(i_layer, n_layer);
     };
 
+    if (qs.params->attn_qkv_type < GGML_TYPE_COUNT && name.find("attn_qkv.weight") != std::string::npos) {
+        new_type = qs.params->attn_qkv_type;
+    }
     // for arches that share the same tensor between the token embeddings and the output, we quantize the token embeddings
     // with the quantization of the output tensor
-    if (name == tn(LLM_TENSOR_OUTPUT, "weight") || (!qs.has_output && name == tn(LLM_TENSOR_TOKEN_EMBD, "weight"))) {
+    else if (name == tn(LLM_TENSOR_OUTPUT, "weight") || (!qs.has_output && name == tn(LLM_TENSOR_TOKEN_EMBD, "weight"))) {
         if (qs.params->output_tensor_type < GGML_TYPE_COUNT) {
             new_type = qs.params->output_tensor_type;
         } else {
@@ -367,7 +447,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_S   || ftype == LLAMA_FTYPE_MOSTLY_IQ2_S  || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M   ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_M   || ftype == LLAMA_FTYPE_MOSTLY_IQ2_K  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K   ||
-                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_KS     || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS ||
+                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_KS     || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ2_K_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ2_KL ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M_R4   ||
                      ftype == LLAMA_FTYPE_MOSTLY_IQ1_S_R4   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M_R4   ||
@@ -379,11 +459,12 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             }
             else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ3_S || ftype == LLAMA_FTYPE_MOSTLY_IQ3_M || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KL ||
                       ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S_R4 ||
-                      ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS_R4) && !qs.has_output) {
+                      ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS_R4) && !qs.has_output) {
                 new_type = GGML_TYPE_IQ5_K;
             }
             else if (new_type != GGML_TYPE_Q8_0 && new_type != GGML_TYPE_Q8_0_R8 && new_type != GGML_TYPE_IQ6_K && new_type != GGML_TYPE_Q6_K_R4 &&
-                     new_type != GGML_TYPE_Q8_K_R8 && new_type != GGML_TYPE_Q8_KV && new_type != GGML_TYPE_Q8_KV_R8) {
+                     new_type != GGML_TYPE_Q8_K_R8 && new_type != GGML_TYPE_Q8_KV && new_type != GGML_TYPE_Q8_KV_R8 &&
+                     new_type != GGML_TYPE_Q8_K_R16) {
                 new_type = GGML_TYPE_Q6_K;
             }
         }
@@ -409,6 +490,12 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ1_BN || ftype == LLAMA_FTYPE_MOSTLY_IQ2_BN || ftype == LLAMA_FTYPE_MOSTLY_IQ2_BN_R4) {
                 new_type = GGML_TYPE_IQ4_NL;
             }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT) {
+                new_type = GGML_TYPE_IQ4_KS;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT) {
+                new_type = GGML_TYPE_IQ3_KS;
+            }
         }
     } else if (name == "per_layer_token_embd.weight") {
         if (qs.params->per_layer_token_embedding_type < GGML_TYPE_COUNT) {
@@ -431,6 +518,12 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
             }
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ1_BN || ftype == LLAMA_FTYPE_MOSTLY_IQ2_BN || ftype == LLAMA_FTYPE_MOSTLY_IQ2_BN_R4) {
                 new_type = GGML_TYPE_IQ4_NL;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT) {
+                new_type = GGML_TYPE_IQ4_KS;
+            }
+            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT) {
+                new_type = GGML_TYPE_IQ3_KS;
             }
         }
     } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ1_S_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M_R4) {
@@ -595,7 +688,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_K && qs.model.hparams.n_gqa() >= 2) {
             new_type = GGML_TYPE_IQ4_K;
         }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS && qs.model.hparams.n_gqa() >= 2) {
+        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT) && qs.model.hparams.n_gqa() >= 2) {
             new_type = GGML_TYPE_IQ4_KS;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_KL && qs.model.hparams.n_gqa() >= 2) {
@@ -616,7 +709,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) new_type = GGML_TYPE_Q5_K;
         else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS ||
                   ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS_R8 ||
-                  ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS) && qs.model.hparams.n_gqa() >= 2) {
+                  ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT) && qs.model.hparams.n_gqa() >= 2) {
             new_type = GGML_TYPE_IQ5_K;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS_R4 && qs.model.hparams.n_gqa() >= 2) {
@@ -641,13 +734,14 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
                 new_type = GGML_TYPE_IQ6_K;
         }
         else if (qs.model.hparams.n_gqa() >= 4 &&
-                 !(arch == LLM_ARCH_DFLASH_DRAFT &&
+                 !((arch == LLM_ARCH_DFLASH_DRAFT ||
+                    (arch == LLM_ARCH_DFLASH && !qs.model.hparams.dflash_dsv4)) &&
                    (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M))) {
             if      (new_type == GGML_TYPE_Q2_K || new_type == GGML_TYPE_IQ3_XXS) new_type = GGML_TYPE_IQ3_S;
             else if (new_type == GGML_TYPE_Q2_K_R4 || new_type == GGML_TYPE_IQ3_XXS_R4) new_type = GGML_TYPE_IQ3_K_R4;
             else if (new_type == GGML_TYPE_Q3_K || new_type == GGML_TYPE_IQ3_S) new_type = GGML_TYPE_Q4_K;
             else if (new_type == GGML_TYPE_IQ3_K) new_type = GGML_TYPE_IQ4_K;
-            else if (new_type == GGML_TYPE_IQ3_KS) new_type = GGML_TYPE_IQ4_KS;
+            else if (new_type == GGML_TYPE_IQ3_KS || new_type == GGML_TYPE_IQ3_NT) new_type = GGML_TYPE_IQ4_KS;
             else if (new_type == GGML_TYPE_IQ2_KL) new_type = GGML_TYPE_IQ4_KS;
             else if (new_type == GGML_TYPE_IQ3_S_R4) new_type = GGML_TYPE_Q4_K_R4;
             else if (new_type == GGML_TYPE_Q3_K_R4) new_type = GGML_TYPE_Q4_K_R4;
@@ -738,7 +832,7 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
         }
         else if (i_layer < n_layer/8 && !qs.has_imatrix &&
                 (ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS ||
-                 ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS ||
+                 ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT ||
                  ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS_R8)) {
             new_type = GGML_TYPE_Q5_K;
         }
@@ -771,11 +865,11 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
                     ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL  ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S   ||
                     ftype == LLAMA_FTYPE_MOSTLY_IQ3_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_K   ||
-                    ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS ||  ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS_R4 ||
+                    ftype == LLAMA_FTYPE_MOSTLY_IQ4_KSS || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NT || ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS ||  ftype == LLAMA_FTYPE_MOSTLY_IQ4_KS_R4 ||
                     ftype == LLAMA_FTYPE_MOSTLY_IQ5_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ5_KS_R4 ||
                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_K  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KL  ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q4_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS_R8 ||
-                    ftype == LLAMA_FTYPE_MOSTLY_Q3_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KT || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS ||
+                    ftype == LLAMA_FTYPE_MOSTLY_Q3_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KT || ftype == LLAMA_FTYPE_MOSTLY_IQ3_KS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_NT ||
                     ftype == LLAMA_FTYPE_MOSTLY_Q2_K_R4|| ftype == LLAMA_FTYPE_MOSTLY_IQ4_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_K_R4 ||
                     ftype == LLAMA_FTYPE_MOSTLY_IQ2_K_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS_R4 || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S_R4) {
                     new_type = GGML_TYPE_Q5_K; // should the IQ_K quants be applied here as the new type for the IQ_K ftypes ?
@@ -839,28 +933,25 @@ static ggml_type llama_tensor_get_type(quantize_state_internal & qs, ggml_type n
         LLAMA_LOG_INFO("Using custom type %s for tensor %s\n", ggml_type_name(new_type), name.c_str());
     }
 
-    auto working_type = change_type_if_necessary(new_type, tensor->ne[0], tensor->ne[1]);
+    auto tentative_new_type = new_type;
+
+    auto working_type = change_type_if_necessary(new_type, tensor->ne[0], tensor->ne[1], false);
     if (working_type != new_type) {
-        ++qs.n_fallback;
         new_type = working_type;
     }
 
-    if (name == "token_embd.weight") {
+    if (is_repack_forbidden(name)) {
         auto working_type = interleaved_properties(new_type).first;
         if (working_type != new_type) {
-            printf("\n============ Token embeddings cannot be quantized with row-interleaved quants\n");
-            printf("---> Changed %s to %s\n", ggml_type_name(new_type), ggml_type_name(working_type));
-            new_type = working_type;
+            auto next_new_type = change_type_if_necessary(working_type, tensor->ne[0], tensor->ne[1], true);
+            printf("\n============ %s tensors cannot be quantized with row-interleaved quants\n", name.c_str());
+            printf("---> Changed %s to %s\n", ggml_type_name(new_type), ggml_type_name(next_new_type));
+            new_type = next_new_type;
         }
     }
 
-    if (name == "per_layer_token_embd.weight") {
-        auto working_type = interleaved_properties(new_type).first;
-        if (working_type != new_type) {
-            printf("\n============ Per-layer Token embeddings cannot be quantized with row-interleaved quants\n");
-            printf("---> Changed %s to %s\n", ggml_type_name(new_type), ggml_type_name(working_type));
-            new_type = working_type;
-        }
+    if (new_type != tentative_new_type) {
+        ++qs.n_fallback;
     }
 
     return new_type;
@@ -959,9 +1050,179 @@ static llama_ftype repacked_ftype(llama_ftype ftype) {
     return ftype;
 }
 
+#ifdef GGML_USE_CUDA
+// Row-split shard: mono kernels, threaded CPU fallback on miss.
+static size_t quantize_cuda_shard_rows(ggml_type new_type, const float * f32_data, char * new_data,
+        const float * imatrix, int device, int64_t nrows, int64_t n_per_row, int64_t nslice,
+        int64_t r0, int64_t nr, size_t row_size, int nthread, const llama_model_quantize_params * params) {
+    size_t bytes = 0;
+    for (int64_t s = 0; s < nslice; ++s) {
+        const float * src_s = f32_data + (s*nrows + r0)*n_per_row;
+        char *        dst_s = new_data + (s*nrows + r0)*row_size;
+        const float * im_s  = imatrix ? imatrix + s*n_per_row : nullptr;
+        size_t nb = ggml_cuda_quantize(device, new_type, src_s, dst_s, nr, n_per_row, 1, im_s);
+        if (nb != (size_t)nr*row_size) {
+            // Same chunk floor as do_quantize below.
+            static const int64_t min_chunk_size = 32 * 512;
+            const int64_t chunk_size = (n_per_row >= min_chunk_size
+                                     ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1)/n_per_row))
+                                     * interleaved_properties(new_type).second;
+            std::vector<std::thread> fallback_workers;
+            nb = llama_tensor_quantize_internal(new_type, src_s, dst_s, chunk_size,
+                    nr, n_per_row, im_s, params->user_data, fallback_workers, nthread);
+        }
+        bytes += nb;
+    }
+    return bytes;
+}
+
+// Largest remainder on group counts, ties low: shards stay multiples of group (repacked asserts).
+static void split_rows_by_weight(int64_t nrows, const float * weights, int n_dev, int64_t * rows, int64_t group) {
+    if (group < 1) {
+        group = 1;
+    }
+    if (nrows % group != 0) {
+        rows[0] = nrows; // not mono-safe: single shard, same as mono
+        for (int i = 1; i < n_dev; ++i) {
+            rows[i] = 0;
+        }
+        return;
+    }
+    const int64_t ngroups = nrows / group;
+    double total = 0.0;
+    for (int i = 0; i < n_dev; ++i) {
+        total += (double) weights[i];
+    }
+    std::vector<double> frac(n_dev, 0.0);
+    int64_t assigned = 0;
+    for (int i = 0; i < n_dev; ++i) {
+        const double exact = total > 0.0 ? (double) ngroups*(double) weights[i]/total : 0.0;
+        const int64_t base = (int64_t) exact;
+        rows[i] = base*group;
+        frac[i] = exact - (double) base;
+        assigned += base;
+    }
+    for (int64_t left = ngroups - assigned; left > 0; --left) {
+        int best = 0;
+        for (int i = 1; i < n_dev; ++i) {
+            if (frac[i] > frac[best]) {
+                best = i;
+            }
+        }
+        rows[best] += group;
+        frac[best] = -1.0;
+    }
+}
+
+// Row-split over n_dev GPUs, one thread per shard.
+static size_t do_quantize_cuda_quantize_split(const ggml_tensor * tensor, ggml_type new_type,
+        const float * f32_data, char * new_data, const float * imatrix,
+        const int * devices, const float * weights, int n_dev, int nthread,
+        const llama_model_quantize_params * params) {
+    if (n_dev <= 0 || n_dev > 16) {
+        return 0;
+    }
+    const int64_t n_per_row = tensor->ne[0];
+    const int64_t nrows     = tensor->ne[1];
+    const int64_t nslice    = tensor->ne[2];
+    const size_t  row_size  = ggml_row_size(new_type, n_per_row);
+
+    std::vector<int64_t> rows(n_dev, 0);
+    split_rows_by_weight(nrows, weights, n_dev, rows.data(), interleaved_properties(new_type).second);
+    std::vector<int64_t> offs(n_dev + 1, 0);
+    for (int i = 0; i < n_dev; ++i) {
+        offs[i + 1] = offs[i] + rows[i];
+    }
+    // Fallback threads share the budget across shards.
+    const int shard_nthread = nthread > 1 ? std::max(1, nthread / n_dev) : 1;
+
+    std::vector<size_t>             bytes(n_dev, 0);
+    std::vector<std::exception_ptr> eptrs(n_dev);
+
+    auto run_shard = [&](int idx) {
+        try {
+            bytes[idx] = quantize_cuda_shard_rows(new_type, f32_data, new_data, imatrix,
+                    devices[idx], nrows, n_per_row, nslice, offs[idx], rows[idx], row_size, shard_nthread, params);
+        }
+        catch (...) {
+            eptrs[idx] = std::current_exception();
+        }
+    };
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n_dev; ++i) {
+        if (rows[i] == 0) {
+            continue;
+        }
+        threads.emplace_back(run_shard, i);
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    for (int i = 0; i < n_dev; ++i) {
+        if (eptrs[i]) {
+            std::rethrow_exception(eptrs[i]);
+        }
+    }
+    return std::accumulate(bytes.begin(), bytes.end(), size_t(0));
+}
+#endif
+
+// The mean-input rule on the rows do_quantize has just written; rows are independent, so the work is split in jobs of rows.
+static void apply_mean_rule(int nthread, const ggml_tensor * tensor, ggml_type new_type, const float * f32_data, char * new_data,
+        const float * imatrix, const float * mean) {
+    const int64_t n_per_row = tensor->ne[0], nrows = tensor->ne[1], nmat = tensor->ne[2];
+    const size_t row_size = ggml_row_size(new_type, n_per_row);
+    constexpr int64_t rows_per_job = 64;
+    const int64_t jobs_per_mat = (nrows + rows_per_job - 1)/rows_per_job;
+    const int64_t njobs = nmat*jobs_per_mat;
+    std::atomic<int64_t> next{0}, changed{0};
+    auto work = [&]() {
+        while (true) {
+            const int64_t job = next++;
+            if (job >= njobs) break;
+            const int64_t i02 = job/jobs_per_mat, r0 = (job%jobs_per_mat)*rows_per_job;
+            const int64_t nr = std::min(rows_per_job, nrows - r0);
+            const int64_t n = ggml_quantize_mean_rule(new_type, f32_data + (i02*nrows + r0)*n_per_row, new_data + (i02*nrows + r0)*row_size,
+                    nr, n_per_row, imatrix + i02*n_per_row, mean + i02*n_per_row);
+            if (n > 0) changed += n;
+        }
+    };
+    std::vector<std::thread> workers;
+    for (int i = 1; i < nthread; ++i) workers.emplace_back(work);
+    work();
+    for (auto & w : workers) w.join();
+    LLAMA_LOG_INFO("mean rule: %lld of %lld rows changed .. ", (long long)changed.load(), (long long)(nmat*nrows));
+}
+
 static void do_quantize(int nthread, const ggml_tensor * tensor, ggml_type new_type, const float * f32_data, char * new_data,
         const float * imatrix, std::vector<std::thread> & workers, size_t & new_size, int chunk_size_multiplier,
-        const llama_model_quantize_params * params) {
+        const llama_model_quantize_params * params, const float * mean = nullptr) {
+    if (mean && imatrix && tensor->ne[3] <= 1 && ggml_quantize_mean_rule_supported(new_type)) {
+        do_quantize(nthread, tensor, new_type, f32_data, new_data, imatrix, workers, new_size, chunk_size_multiplier, params);
+        apply_mean_rule(nthread, tensor, new_type, f32_data, new_data, imatrix, mean);
+        return;
+    }
+#ifdef GGML_USE_CUDA
+    if (params->cuda_quantize) {
+        // ne[3] > 1 stays on CPU (unthreaded 4th dim).
+        if (tensor->ne[3] <= 1) {
+            if (params->cuda_quantize_n_devices > 0) {
+                // 2+ devices: row-split (same hashes); missed shards fall back on shared threads.
+                new_size = do_quantize_cuda_quantize_split(tensor, new_type, f32_data, new_data, imatrix,
+                        params->cuda_quantize_devices, params->cuda_quantize_split, params->cuda_quantize_n_devices, nthread, params);
+            } else {
+                new_size = ggml_cuda_quantize(params->cuda_quantize_device, new_type, f32_data, new_data, tensor->ne[1], tensor->ne[0], tensor->ne[2], imatrix);
+            }
+            if (new_size > 0) {
+                if (!ggml_validate_row_data(new_type, new_data, new_size)) {
+                    throw std::runtime_error("quantized data validation failed");
+                }
+                return;
+            }
+        }
+    }
+#endif
     if (nthread > 1 && (tensor->ne[2] % nthread == 0 || tensor->ne[2] >= 2*nthread)) {
         std::mutex mutex;
         int counter = 0;
@@ -1025,9 +1286,238 @@ static void do_quantize(int nthread, const ggml_tensor * tensor, ggml_type new_t
     }
 }
 
-static void llama_model_quantize_internal(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params, const uint16_t n_split, const size_t * tensor_ids) {
+static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_type new_type,
+        std::vector<no_init<float>> & f32_buf, std::vector<no_init<uint8_t>> & work, std::ostream & fout,
+        const float * imatrix, std::vector<std::thread> & workers, size_t & new_size, int chunk_size_multiplier,
+        const llama_model_quantize_params * params, const float * mean = nullptr) {
+    const int64_t n_per_row = tensor->ne[0];
+    const int64_t max_slab_elements = params->slab_size / sizeof(float);
+    const int64_t nslices = tensor->ne[2]*tensor->ne[3];
+    ggml_tensor slab = *tensor;
+    new_size = 0;
+    auto quantize_slab = [&](int64_t nelements, const float * slab_imatrix, const float * slab_mean) {
+        const float * f32_data = (const float *)slab.data;
+        if (tensor->type != GGML_TYPE_F32) {
+            llama_tensor_dequantize_internal(&slab, f32_buf, workers, nelements, nthread);
+            f32_data = (const float *)f32_buf.data();
+        }
+        size_t slab_size = 0;
+        do_quantize(nthread, &slab, new_type, f32_data, (char *)work.data(),
+                slab_imatrix, workers, slab_size, chunk_size_multiplier, params, slab_mean);
+        fout.write((const char *)work.data(), slab_size);
+        new_size += slab_size;
+    };
+    if (nslices > 1) {
+        // whole slices: do_quantize indexes the imatrix per slice
+        const int64_t slice_elements  = n_per_row*tensor->ne[1];
+        const size_t  slice_out_bytes = ggml_row_size(new_type, n_per_row)*tensor->ne[1];
+        const int64_t slices_per_slab = std::max<int64_t>(1, max_slab_elements/slice_elements);
+        if (work.size() < slices_per_slab*slice_out_bytes) work.resize(slices_per_slab*slice_out_bytes);
+        for (int64_t first = 0; first < nslices; first += slices_per_slab) {
+            const int64_t n = std::min(slices_per_slab, nslices - first);
+            slab.ne[2] = n;
+            slab.ne[3] = 1;
+            slab.data  = (char *)tensor->data + first*tensor->nb[2];
+            quantize_slab(n*slice_elements, imatrix ? imatrix + first*n_per_row : nullptr, mean ? mean + first*n_per_row : nullptr);
+        }
+    } else {
+        const int64_t nrows         = ggml_nrows(tensor);
+        const size_t  row_out_bytes = ggml_row_size(new_type, n_per_row);
+        const int64_t group = std::lcm<int64_t>(interleaved_properties(tensor->type).second, chunk_size_multiplier);
+        int64_t rows_per_slab = std::max<int64_t>(group, max_slab_elements/n_per_row);
+        rows_per_slab -= rows_per_slab % group;
+        if (work.size() < rows_per_slab*row_out_bytes) work.resize(rows_per_slab*row_out_bytes);
+        for (int64_t first = 0; first < nrows; first += rows_per_slab) {
+            const int64_t n = std::min(rows_per_slab, nrows - first);
+            slab.ne[1] = n;
+            slab.ne[2] = 1;
+            slab.ne[3] = 1;
+            slab.data  = (char *)tensor->data + first*tensor->nb[1];
+            quantize_slab(n*n_per_row, imatrix, mean);
+        }
+    }
+}
+
+static void estimate_imatrix_internal(const std::string & fname_inp,
+        const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix,
+        const size_t * tensor_ids = nullptr);
+
+static std::string nt_companion_name(const std::string & name, const char * suffix) {
+    const std::string w = ".weight";
+    const std::string base = name.size() > w.size() && name.compare(name.size() - w.size(), w.size(), w) == 0 ? name.substr(0, name.size() - w.size()) : name;
+    return base + suffix;
+}
+
+static void nt_exact_values(ggml_type type, const ggml_tensor * tensor, const float * f32_data, const char * qdata, const float * imatrix, int nthread,
+        std::vector<int32_t> & cols, std::vector<ggml_bf16_t> & vals) {
+    GGML_ASSERT(imatrix && tensor->ne[3] == 1);
+    const int64_t K = tensor->ne[0], nr = tensor->ne[1], nm = tensor->ne[2];
+    int32_t probe[16];
+    const int k = iqk_nt_exact_columns(imatrix, K, probe);
+    GGML_ASSERT(k > 0 && k <= 16);
+    cols.resize(k*nm);
+    vals.resize(nr*k*nm);
+    for (int64_t m = 0; m < nm; ++m) GGML_ASSERT(iqk_nt_exact_columns(imatrix + m*K, K, cols.data() + m*k) == k);
+    GGML_ASSERT(type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT);
+    const size_t rs = ggml_row_size(type, K);
+    std::atomic<int64_t> next{0};
+    auto work = [&]() {
+        std::vector<float> y(K);
+        for (int64_t g0 = next.fetch_add(64); g0 < nm*nr; g0 = next.fetch_add(64)) {
+            for (int64_t g = g0; g < std::min(g0 + 64, nm*nr); ++g) {
+                const int64_t m = g/nr, r = g%nr;
+                if (type == GGML_TYPE_IQ3_NT) dequantize_row_iq3_nt(qdata + g*rs, y.data(), K);
+                else dequantize_row_iq4_nt(qdata + g*rs, y.data(), K);
+                for (int j = 0; j < k; ++j) {
+                    const int c = cols[m*k + j];
+                    vals[m*nr*k + j*nr + r] = ggml_fp32_to_bf16(f32_data[g*K + c] - y[c]);
+                }
+            }
+        }
+    };
+    std::vector<std::thread> th;
+    for (int t = 1; t < nthread; ++t) th.emplace_back(work);
+    work();
+    for (auto & t : th) t.join();
+}
+
+static std::vector<uint8_t> nt_read_tensor(llama_model_loader & ml, int i) {
+    const auto * w = ml.get_weight(i);
+    std::vector<uint8_t> data(ggml_nbytes(w->tensor));
+    ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+    ml.files.at(w->idx)->read_raw(data.data(), data.size());
+    return data;
+}
+
+static void nt_restore_exact_values(llama_model_loader & ml, int i_cols, int i_vals, const ggml_tensor * tensor, float * f32_data) {
+    const ggml_tensor * vt = ml.get_weight(i_vals)->tensor;
+    const int64_t K = tensor->ne[0], nr = tensor->ne[1], nm = tensor->ne[2], k = vt->ne[1];
+    const auto cols = nt_read_tensor(ml, i_cols);
+    const auto vals = nt_read_tensor(ml, i_vals);
+    const int32_t * c = (const int32_t *) cols.data();
+    for (int64_t m = 0; m < nm; ++m) {
+        for (int64_t j = 0; j < k; ++j) {
+            const int32_t col = c[m*k + j];
+            GGML_ASSERT(col >= 0 && col < K);
+            for (int64_t r = 0; r < nr; ++r) {
+                const int64_t iv = m*nr*k + j*nr + r;
+                const float v = vt->type == GGML_TYPE_F32 ? ((const float *) vals.data())[iv] : ggml_bf16_to_fp32(((const ggml_bf16_t *) vals.data())[iv]);
+                f32_data[(m*nr + r)*K + col] += v;
+            }
+        }
+    }
+}
+
+static const float * find_imatrix_data(const std::string & name, size_t expected_size,
+        const std::unordered_map<std::string, std::vector<float>> * imatrix_data, bool verbose = true) {
+    const float * imatrix = nullptr;
+    if (imatrix_data) {
+        auto it = imatrix_data->find(name);
+        if (it == imatrix_data->end()) {
+            if (auto pos1 = name.find("ffn_up_exps.weight"), pos2 = name.find("ffn_gate_exps.weight"); pos1 != std::string::npos || pos2 != std::string::npos) {
+                // Merged ffn_up/gate_exps hack
+                auto pos = pos1 != std::string::npos ? pos1 : pos2;
+                auto merged_name = name.substr(0, pos) + "ffn_gate_up_exps.weight";
+                it = imatrix_data->find(merged_name);
+                if (it == imatrix_data->end()) {
+                    auto up_name = name.substr(0, pos) + "ffn_up_exps.weight";
+                    it = imatrix_data->find(up_name);
+                }
+            } else if (auto pos = name.find("ffn_gate_up_exps.weight"); pos != std::string::npos) {
+                auto not_merged_name = name.substr(0, pos) + "ffn_up_exps.weight";
+                it = imatrix_data->find(not_merged_name);
+            } else if (auto pos2 = name.find("ffn_gate.weight"); pos2 != std::string::npos) {
+                auto up_name = name.substr(0, pos2) + "ffn_up.weight";
+                it = imatrix_data->find(up_name);
+            } else if (auto pos3 = name.find("_down_inject.weight"); pos3 != std::string::npos) {
+                it = imatrix_data->find(name.substr(0, pos3) + "_down.weight");
+            } else if (auto pos4 = name.find("attn_qkv_gate.weight"); pos4 != std::string::npos) {
+                it = imatrix_data->find(name.substr(0, pos4) + "attn_qkv.weight");
+            } else if (auto pos5 = name.find("ssm_beta_alpha.weight"); pos5 != std::string::npos) {
+                it = imatrix_data->find(name.substr(0, pos5) + "ssm_beta.weight");
+            } else {
+                // MLA hack: most imatrix files floating around the Internet have been computed with standard attention.
+                //           This means that the imatrix file does not contain data for the *.attn_k_b.weight and *.attn_v_b.weight
+                //           required by MLA. But the *.attn_v_b.weight tensors "see" the exact same activations as the
+                //           *.attn_kv_b.weight tensors used in standard attention. Hence, if we find imatrix data for
+                //           *.attn_kv_b.weight we can use it for *.attn_v_b.weight and vice versa.
+                static std::array<std::string, 2> alternatives{".attn_v_b.weight", ".attn_kv_b.weight"};
+                for (int j = 0; j < int(alternatives.size()); ++j) {
+                    if (auto pos = name.find(alternatives[j]); pos != std::string::npos) {
+                        int j1 = (j + 1) % alternatives.size();
+                        auto alternative_name = name.substr(0, pos) + alternatives[j1];
+                        it = imatrix_data->find(alternative_name);
+                        break;
+                    }
+                }
+            }
+        }
+        if (it == imatrix_data->end()) {
+            if (verbose) LLAMA_LOG_INFO("Did not find input imatrix data for %s\n", name.c_str());
+        } else {
+            if (it->second.size() == expected_size) {
+                imatrix = it->second.data();
+            } else if (verbose) {
+                LLAMA_LOG_INFO("imatrix size %d is different from expected size %d for tensor %s -> ignoring\n",
+                        int(it->second.size()), int(expected_size), name.c_str());
+            }
+        }
+    }
+    return imatrix;
+}
+
+// --individual-tensors writes every tensor in exactly the type asked for (pure shards). Where that type cannot hold the
+// tensor, the run stops with the reason instead of writing another type, so the caller can pick the next type itself.
+static std::string individual_type_problem(const llama_model & model, const ggml_tensor * tensor, ggml_type type) {
+    const std::string name = ggml_get_name(tensor);
+    const int64_t nx = tensor->ne[0], ny = tensor->ne[1];
+    if (type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT) {
+        return "it stores two companion tensors next to the weight, so a shard set of one tensor per file would no longer match its tensor count";
+    }
+    if (ggml_is_quantized(type)) {
+        const int64_t blck = ggml_row_blck_size(type);
+        if (nx % blck != 0) {
+            return format("its rows have %lld values, not a multiple of %lld as %s needs", (long long)nx, (long long)blck, ggml_type_name(type));
+        }
+    }
+    if ((type == GGML_TYPE_IQ1_BN || type == GGML_TYPE_IQ2_BN || type == GGML_TYPE_IQ2_BN_R4) && nx % QK_IQ1BN != 0) {
+        return format("its rows have %lld values, not a multiple of %d", (long long)nx, QK_IQ1BN);
+    }
+    if (type == GGML_TYPE_IQ3_KS_R16 && (nx % 32 != 0 || ny % 16 != 0)) {
+        return format("%s needs a multiple of 32 columns and of 16 rows, the tensor is %lld x %lld", ggml_type_name(type), (long long)nx, (long long)ny);
+    }
+    const int num_rows = interleaved_properties(type).second;
+    if (num_rows > 1) {
+        if (is_repack_forbidden(name)) {
+            return format("it is read one row at a time (embedding lookup), and %s packs %d rows together; ask for %s", ggml_type_name(type), num_rows,
+                    ggml_type_name(interleaved_properties(type).first));
+        }
+        if (ny % num_rows != 0) {
+            return format("it has %lld rows, and %s packs %d rows together", (long long)ny, ggml_type_name(type), num_rows);
+        }
+        if (splits_merged_pair(model, name, type)) {
+            return format("the two halves of this merged pair are loaded as row views, and %s would pack rows of both halves together", ggml_type_name(type));
+        }
+    }
+    return std::string();
+}
+
+static void llama_model_quantize_internal(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params,
+        const uint16_t n_split_total, const size_t * tensor_ids) {
+    // --individual-tensors: only the listed shards of a split model are read and written, each as a shard of the whole set
+    const bool individual = tensor_ids != nullptr;
+    if (individual && !params->keep_split) {
+        throw std::runtime_error("--individual-tensors needs --keep-split");
+    }
     ggml_type default_type;
     llama_ftype ftype = params->ftype;
+
+    std::unordered_map<std::string, std::vector<float>> new_imatrix;
+    auto the_imatrix = params->imatrix;
+    if (params->estimate_imatrix) {
+        estimate_imatrix_internal(fname_inp, params, new_imatrix, tensor_ids);
+        the_imatrix = &new_imatrix;
+    }
 
     switch (ftype) {
         case LLAMA_FTYPE_MOSTLY_Q4_0: default_type = GGML_TYPE_Q4_0; break;
@@ -1060,6 +1550,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         case LLAMA_FTYPE_MOSTLY_Q6_K:    default_type = GGML_TYPE_Q6_K;    break;
         case LLAMA_FTYPE_MOSTLY_Q6_K_R4: default_type = GGML_TYPE_Q6_K_R4; break;
         case LLAMA_FTYPE_MOSTLY_Q8_K_R8: default_type = GGML_TYPE_Q8_K_R8; break;
+        case LLAMA_FTYPE_MOSTLY_Q8_K_R16:default_type = GGML_TYPE_Q8_K_R16;break;
         case LLAMA_FTYPE_MOSTLY_Q8_KV_R8: default_type = GGML_TYPE_Q8_KV_R8; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: default_type = GGML_TYPE_IQ2_XXS; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS_R4:default_type = GGML_TYPE_IQ2_XXS_R4; break;
@@ -1067,8 +1558,12 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         case LLAMA_FTYPE_MOSTLY_IQ2_XS_R4:default_type = GGML_TYPE_IQ2_XS_R4;  break;
         case LLAMA_FTYPE_MOSTLY_IQ2_KS:  default_type = GGML_TYPE_IQ2_KS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ1_KT:  default_type = GGML_TYPE_IQ1_KT;  break;
+        case LLAMA_FTYPE_MOSTLY_PQ2_0:   default_type = GGML_TYPE_PQ2_0;   break;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_0:  default_type = GGML_TYPE_PTQ1_0;  break;
+        case LLAMA_FTYPE_MOSTLY_PQ2_0_R8: default_type = GGML_TYPE_PQ2_0_R8;   break;
+        case LLAMA_FTYPE_MOSTLY_PTQ1_0_R8:default_type = GGML_TYPE_PTQ1_0_R8;  break;
         case LLAMA_FTYPE_MOSTLY_IQ2_KT:  default_type = GGML_TYPE_IQ2_KT;  break;
-        case LLAMA_FTYPE_MOSTLY_IQ2_S:   default_type = GGML_TYPE_IQ2_XS;  break;
+        case LLAMA_FTYPE_MOSTLY_IQ2_S:   default_type = params->pure ? GGML_TYPE_IQ2_S  : GGML_TYPE_IQ2_XS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ2_M:   default_type = GGML_TYPE_IQ2_S;   break;
         case LLAMA_FTYPE_MOSTLY_IQ2_M_R4:default_type = GGML_TYPE_IQ2_S_R4;break;
         case LLAMA_FTYPE_MOSTLY_IQ3_XXS: default_type = GGML_TYPE_IQ3_XXS; break;
@@ -1086,17 +1581,25 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         case LLAMA_FTYPE_MOSTLY_IQ4_NL_R4:default_type = GGML_TYPE_IQ4_NL_R4;break;
         case LLAMA_FTYPE_MOSTLY_IQ4_XS_R8:default_type = GGML_TYPE_IQ4_XS_R8;break;
         case LLAMA_FTYPE_MOSTLY_Q4_0_R8: default_type = GGML_TYPE_Q4_0_R8; break;
+        case LLAMA_FTYPE_MOSTLY_Q2_0_R8: default_type = GGML_TYPE_Q2_0_R8; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0_R4: default_type = GGML_TYPE_Q5_0_R4; break;
         case LLAMA_FTYPE_MOSTLY_Q6_0_R4: default_type = GGML_TYPE_Q6_0_R4; break;
         case LLAMA_FTYPE_MOSTLY_Q8_0_R8: default_type = GGML_TYPE_Q8_0_R8; break;
         case LLAMA_FTYPE_MOSTLY_MXFP4:   default_type = GGML_TYPE_MXFP4;   break;
         case LLAMA_FTYPE_MOSTLY_MXFP4_R8:default_type = GGML_TYPE_MXFP4_R8;break;
+        case LLAMA_FTYPE_MOSTLY_NVFP4_KS:default_type = GGML_TYPE_NVFP4_KS;break;
         case LLAMA_FTYPE_MOSTLY_Q1_0_G128: default_type = GGML_TYPE_Q1_0_G128; break;
+        case LLAMA_FTYPE_MOSTLY_Q1_0_G128_R8: default_type = GGML_TYPE_Q1_0_G128_R8; break;
         case LLAMA_FTYPE_MOSTLY_IQ4_XS:  default_type = GGML_TYPE_IQ4_XS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ4_KS:  default_type = GGML_TYPE_IQ4_KS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ4_KS_R4:default_type = GGML_TYPE_IQ4_KS_R4;break;
         case LLAMA_FTYPE_MOSTLY_IQ5_KS_R4:default_type = GGML_TYPE_IQ5_KS_R4;break;
+        case LLAMA_FTYPE_MOSTLY_IQ3_KS_R16:default_type = GGML_TYPE_IQ3_KS_R16; break;
+        case LLAMA_FTYPE_MOSTLY_IQ4_KS_R16:default_type = GGML_TYPE_IQ4_KS_R16;break;
+        case LLAMA_FTYPE_MOSTLY_IQ5_KS_R16:default_type = GGML_TYPE_IQ5_KS_R16;break;
         case LLAMA_FTYPE_MOSTLY_IQ4_KSS: default_type = GGML_TYPE_IQ4_KSS; break;
+        case LLAMA_FTYPE_MOSTLY_IQ4_NT:  default_type = GGML_TYPE_IQ4_NT;  break;
+        case LLAMA_FTYPE_MOSTLY_IQ3_NT:  default_type = GGML_TYPE_IQ3_NT;  break;
         case LLAMA_FTYPE_MOSTLY_IQ5_KS:  default_type = GGML_TYPE_IQ5_KS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ2_K:   default_type = GGML_TYPE_IQ2_K;   break;
         case LLAMA_FTYPE_MOSTLY_IQ2_K_R4:default_type = GGML_TYPE_IQ2_K_R4;break;
@@ -1113,12 +1616,20 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         case LLAMA_FTYPE_MOSTLY_IQ3_S:   default_type = GGML_TYPE_IQ3_S;   break;
         case LLAMA_FTYPE_MOSTLY_IQ3_S_R4:default_type = GGML_TYPE_IQ3_S_R4;break;
         case LLAMA_FTYPE_MOSTLY_IQ3_M:   default_type = GGML_TYPE_IQ3_S;   break;
-        case LLAMA_FTYPE_MOSTLY_Q4_0_4_4: default_type = GGML_TYPE_Q4_0_4_4; break;
-        case LLAMA_FTYPE_MOSTLY_Q4_0_4_8: default_type = GGML_TYPE_Q4_0_4_8; break;
-        case LLAMA_FTYPE_MOSTLY_Q4_0_8_8: default_type = GGML_TYPE_Q4_0_8_8; break;
 
         default: throw std::runtime_error(format("invalid output file type %d\n", ftype));
     }
+
+    if (params->custom_quants && !ggml_is_quantized(default_type)) {
+        LLAMA_LOG_WARN("%s: ignoring --custom-q rules because default type %s is not quantized\n",
+                __func__, ggml_type_name(default_type));
+    }
+
+#ifndef GGML_USE_CUDA
+    if (params->cuda_quantize) {
+        LLAMA_LOG_WARN("%s: ignoring --cuda-quantize because this build has no CUDA backend\n", __func__);
+    }
+#endif
 
     int nthread = params->nthread;
 
@@ -1144,6 +1655,14 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             /* defer_experts */ false, kv_overrides, nullptr, tensor_ids);
     ml.init_mappings(false); // no prefetching
 
+    if (individual) {
+        const int kid = gguf_find_key(ml.meta, ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str());
+        const int n_split_meta = kid >= 0 && gguf_get_kv_type(ml.meta, kid) == GGUF_TYPE_UINT16 ? gguf_get_val_u16(ml.meta, kid) : -1;
+        if (n_split_meta != n_split_total) {
+            throw std::runtime_error(format("the input file name says %d shards, but its metadata says %d", n_split_total, n_split_meta));
+        }
+    }
+
     llama_model model;
     try {
         llm_load_arch(ml, model);
@@ -1159,11 +1678,12 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     struct quantize_state_internal qs(model, params);
 
     if (params->only_copy) {
-        ftype = model.ftype;
+        ftype = model.ftype == LLAMA_FTYPE_MOSTLY_F8_E4M3 ? LLAMA_FTYPE_MOSTLY_F8_E4M3_KS : model.ftype;
     }
     const std::unordered_map<std::string, std::vector<float>> * imatrix_data = nullptr;
-    if (!params->only_repack && params->imatrix) {
-        imatrix_data = static_cast<const std::unordered_map<std::string, std::vector<float>>*>(params->imatrix);
+    const auto * imatrix_mean_data = params->only_repack ? nullptr : static_cast<const std::unordered_map<std::string, std::vector<float>>*>(params->imatrix_mean);
+    if (!params->only_repack && the_imatrix) {
+        imatrix_data = static_cast<const std::unordered_map<std::string, std::vector<float>>*>(the_imatrix);
         if (imatrix_data) {
             LLAMA_LOG_INFO("================================ Have weights data with %d entries\n",int(imatrix_data->size()));
             qs.has_imatrix = true;
@@ -1233,6 +1753,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
 
         if (params->only_repack) {
             auto repacked_type = (ggml_type)iqk_repacked_type(meta);
+            if (splits_merged_pair(model, name, repacked_type)) repacked_type = meta->type;
             bool repack = false, modify = false;
             if (repacked_type != meta->type) {
                 repack = true;
@@ -1270,7 +1791,11 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             printf("=========================== %s: nothing to do for only_repack option\n", __func__);
             return;
         }
-        ftype = repacked_ftype(model.ftype);
+        // Keep the requested ftype when the source has no known mapping.
+        auto repacked = repacked_ftype(model.ftype);
+        ftype = repacked != model.ftype ? repacked
+              : params->ftype != LLAMA_FTYPE_ALL_F32 ? params->ftype
+              : model.ftype;
         printf("===================== Model ftype: %s: Repacked ftype: %s\n", llama_model_ftype_name(model.ftype).c_str(),
                 llama_model_ftype_name(ftype).c_str());
     }
@@ -1304,21 +1829,29 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     std::vector<no_init<uint8_t>> read_data;
     std::vector<no_init<uint8_t>> work;
     std::vector<no_init<float>> f32_conv_buf;
+    std::vector<float> estimated_imatrix;
 
-    uint16_t n_outupts = 1;
+    uint16_t n_split = 1;
     // Assume split index is continuous
     if (params->keep_split) {
         for (int i = 0; i < ml.n_tensors; ++i) {
-            n_outupts = std::max(uint16_t(ml.get_weight(i)->idx+1), n_outupts);
+            n_split = std::max(uint16_t(ml.split_no(ml.get_weight(i)->idx)+1), n_split);
         }
     }
-    std::vector<gguf_context*> ctx_outs(n_outupts, NULL);
+    if (individual) {
+        // the shards written are named and numbered as shards of the whole set
+        n_split = n_split_total;
+    }
+    std::vector<gguf_context*> ctx_outs(n_split, NULL);
     ctx_outs[0] = ctx_out;
 
     ggml_tensor extra;
     ggml_tensor * output_meta = ml.get_tensor_meta("output.weight");
     if (!output_meta) {
         output_meta = ml.get_tensor_meta("token_embd.weight");
+    }
+    if (params->extra_output_type == GGML_TYPE_F8_E4M3 || params->extra_output_type == GGML_TYPE_F8_E4M3_KS || params->extra_output_type == GGML_TYPE_F8_E4M3_B128) {
+        throw std::runtime_error("F8 types are not quantization targets; use COPY to repack type 43");
     }
     ggml_tensor * output_tensor = nullptr;
     if (params->extra_output_type != GGML_TYPE_COUNT) {
@@ -1352,117 +1885,13 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         }
     }
 
-    // populate the original tensors so we get an initial meta data
-    for (int i = 0; i < ml.n_tensors; ++i) {
-        auto weight = ml.get_weight(i);
-        uint16_t i_split = params->keep_split ? weight->idx : 0;
-        struct ggml_tensor * tensor = weight->tensor;
-        if (ctx_outs[i_split] == NULL) {
-            ctx_outs[i_split] = gguf_init_empty();
-        }
-        gguf_add_tensor(ctx_outs[i_split], tensor);
-        if (tensor == output_tensor) {
-            gguf_add_tensor(ctx_outs[i_split], &extra);
-        }
-    }
-
-    // Set split info if needed
-    if (n_split > 1) {
-        for (int k = 0; k < ml.n_tensors + 1; ++k) {
-            size_t i = (k == 0) ? 0 : tensor_ids[k - 1];
-            gguf_set_val_u16(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_NO).c_str(), i);
-            gguf_set_val_u16(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str(), n_split);
-            gguf_set_val_i32(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), n_split - 1);
-        }
-    }
-
-    int cur_split = -1;
-    std::ofstream fout;
-    std::vector<bool> split_skipped(n_split, false);
-    auto close_ofstream = [&]() {
-        // Write metadata and close file handler
-        if (fout.is_open()) {
-            fout.seekp(0);
-            std::vector<uint8_t> data(gguf_get_meta_size(ctx_outs[cur_split]));
-            gguf_get_meta_data(ctx_outs[cur_split], data.data());
-            fout.write((const char *) data.data(), data.size());
-            fout.close();
-        }
-    };
-    auto new_ofstream = [&](int index) {
-        if (params->dry_run) {
-            return;
-        }
-        cur_split = index;
-        GGML_ASSERT(ctx_outs[cur_split] && "Find uninitialized gguf_context");
-        std::string fname = fname_out;
-        if (params->keep_split) {
-            char split_path[PATH_MAX] = {0};
-            llama_split_path(split_path, sizeof(split_path), fname_out.c_str(), cur_split, n_split);
-            fname = std::string(split_path);
-        }
-
-        if (params->partial_requant) {
-            std::ifstream test_file(fname);
-            if (test_file) {
-                LLAMA_LOG_INFO("%s: split file %s exists, skipping\n", __func__, fname.c_str());
-                split_skipped[cur_split] = true;
-                fout = std::ofstream();
-                return;
-            }
-        }
-
-        if (params->skip_first_shard) {
-            if (cur_split == 0) {
-                LLAMA_LOG_INFO("%s: split file %s skipped because --skip-first-shard is enabled\n", __func__, fname.c_str());
-                return;
-            }
-        }
-
-        ensure_output_directory(fname);
-        fout = std::ofstream(fname, std::ios::binary);
-        fout.exceptions(std::ofstream::failbit); // fail fast on write errors
-        const size_t meta_size = gguf_get_meta_size(ctx_outs[cur_split]);
-        // placeholder for the meta data
-        ::zeros(fout, meta_size);
-    };
-
-    const auto tn = LLM_TN(model.arch);
-    new_ofstream(0);
-    for (size_t k = 0; k < ml.n_tensors; ++k) {
-        auto weight = ml.get_weight(k);
-        struct ggml_tensor * tensor = weight->tensor;
-        if (weight->idx != cur_split && params->keep_split) {
-            close_ofstream();
-            new_ofstream(weight->idx);
-        }
-
-        if (params->partial_requant && split_skipped[cur_split]) {
-            const std::string name = ggml_get_name(tensor);
-            gguf_set_tensor_type(ctx_outs[cur_split], name.c_str(), tensor->type);
-            gguf_set_tensor_data(ctx_outs[cur_split], name.c_str(), tensor->data, ggml_nbytes(tensor));
-            continue;
-        }
-
-        std::string name = ggml_get_name(tensor);
-
-        if (!ml.use_mmap) {
-            if (read_data.size() < ggml_nbytes(tensor)) {
-                read_data.resize(ggml_nbytes(tensor));
-            }
-            tensor->data = read_data.data();
-        }
-        ml.load_data_for(tensor, k+1);
-
-        LLAMA_LOG_INFO("[%4d/%4d] %36s - [%s], type = %6s, ",
-               ++idx, ml.n_tensors,
-               ggml_get_name(tensor),
-               llama_format_tensor_shape(tensor).c_str(),
-               ggml_type_name(tensor->type));
+    auto get_new_type = [&](quantize_state_internal & qs, ggml_tensor * tensor) {
+        const std::string name = ggml_get_name(tensor);
 
         bool quantize = tensor->type != GGML_TYPE_I32 &&
                         tensor->type != GGML_TYPE_I64 &&
                         tensor->type != GGML_TYPE_I16 &&
+                        tensor->type != GGML_TYPE_BF16_R16 &&
                         tensor->type != GGML_TYPE_I8; // i.e., do not quantize tensors holding int values
 
         // This used to be a regex, but <regex> has an extreme cost to compile times.
@@ -1493,71 +1922,58 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         // do not quantize Mamba's small yet 2D weights
         // NOTE: can't use LLM_TN here because the layer number is not known
         quantize &= name.find("ssm_conv1d")        == std::string::npos;
+        quantize &= name.find("shortconv.conv")     == std::string::npos;
+        quantize &= name.find("ple_conv1d")        == std::string::npos;
         quantize &= name.find("ssm_x.weight")      == std::string::npos;
         quantize &= name.find("ssm_dt.weight")     == std::string::npos;
 
         // do not quantize relative position bias (T5)
         quantize &= name.find("attn_rel_b.weight") == std::string::npos;
 
+        // do not quantize the mHC projection weights
+        if (model.arch == LLM_ARCH_XING4_0 || model.arch == LLM_ARCH_SENSENOVA_LOOP) {
+            quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
+            quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
+        }
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            quantize &= name.find("hc_") == std::string::npos;
+        }
+
+        if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+            quantize &= name.find("_conv.weight")  == std::string::npos;
+            quantize &= name.find("_clip.weight")  == std::string::npos;
+            quantize &= name.find("attn_rel_bias") == std::string::npos;
+            quantize &= name.find("_res_query.weight") == std::string::npos;
+            // loop_* is covered by the generic guard below
+        }
+        // Keep cross-pass adapters in FP32.
+        if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
+            quantize &= name.find(".loop_") == std::string::npos && name.rfind("loop_", 0) != 0;
+        }
+        quantize &= name.rfind("decision.", 0) != 0;
+
+        // Dory: raw learned per-channel nGPT scales and residual rates must stay unquantized
+        if (model.arch == LLM_ARCH_DORY) {
+            quantize &= name.find("output_scale.weight")    == std::string::npos;
+            quantize &= name.find("attn_qk_scale.weight")   == std::string::npos;
+            quantize &= name.find("attn_gate_scale.weight") == std::string::npos;
+            quantize &= name.find("ffn_gate_scale.weight")  == std::string::npos;
+            quantize &= name.find("ffn_up_scale.weight")    == std::string::npos;
+            quantize &= name.find("residual_alpha.weight")  == std::string::npos;
+        }
+
         // quantize the extra output tensor
         quantize = tensor == output_tensor || quantize;
 
-        enum ggml_type new_type;
-        void * new_data = nullptr;
-        size_t new_size = 0;
-
-        if (params->only_repack) {
-            ggml_type repacked_type = (ggml_type)iqk_repacked_type(tensor);
-            bool modify = !is_repacked && iqk_should_modify_tensor(tensor);
-            if ((modify || repacked_type != tensor->type) && repack_pattern) {
-                bool found = false;
-                for (auto& r : *repack_pattern) {
-                    std::regex pattern(r);
-                    if (std::regex_search(tensor->name, pattern)) {
-                        found = true; break;
-                    }
-                }
-                if (!found) {
-                    modify = false;
-                    repacked_type = tensor->type;
-                }
-            }
-            if (modify || repacked_type != tensor->type) {
-                new_type = repacked_type;
-                new_size = ggml_nbytes(tensor);
-                if (!params->dry_run) {
-                    if ((int)work.size() < new_size) work.resize(new_size);
-                    new_data = work.data();
-
-                    auto aux_tensor = *tensor;
-                    aux_tensor.data = work.data();
-                    std::memcpy(aux_tensor.data, tensor->data, new_size);
-
-                    if (repacked_type != tensor->type) {
-                        iqk_repack_tensor(&aux_tensor);
-                        GGML_ASSERT(aux_tensor.type == repacked_type);
-                    } else {
-                        bool did_modify = iqk_modify_tensor(&aux_tensor);
-                        GGML_ASSERT(did_modify);
-                    }
-                }
-            }
-            else {
-                new_type = tensor->type;
-                new_size = ggml_nbytes(tensor);
-                new_data = tensor->data;
-            }
-            LLAMA_LOG_INFO("size = %8.3f MB, type = %s\n", new_size/1024.0/1024.0, ggml_type_name(new_type));
-            goto QuantizationDone;
-        }
-
+        enum ggml_type new_type = tensor->type;
         if (quantize) {
 
             new_type = default_type;
 
             // get more optimal quantization type based on the tensor shape, layer, etc.
             if (params->pure) {
-                auto working_type = change_type_if_necessary(new_type, tensor->ne[0], tensor->ne[1]);
+                // --individual-tensors: no silent change of type, see the check after the per-tensor type options
+                auto working_type = individual ? new_type : change_type_if_necessary(new_type, tensor->ne[0], tensor->ne[1], false);
                 if (working_type != new_type) {
                     ++qs.n_fallback;
                     new_type = working_type;
@@ -1606,13 +2022,23 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                 new_type = params->ffn_up_type;
             }
 
-            if (strcmp(tensor->name, "token_embd.weight") == 0) {
-                // token embeddings cannot be quantized with row-interleaved quants
+            if (individual && params->pure) {
+                const std::string why = individual_type_problem(model, tensor, new_type);
+                if (!why.empty()) {
+                    throw std::runtime_error(format("%s cannot be written as %s: %s (--individual-tensors writes only the type asked for)",
+                            tensor->name, ggml_type_name(new_type), why.c_str()));
+                }
+            }
+
+            if (is_repack_forbidden(tensor->name)) {
+                // token embeddings and engram tensors cannot be quantized with row-interleaved quants
                 auto working_type = interleaved_properties(new_type).first;
                 if (working_type != new_type) {
-                    printf("\n============ Token embeddings cannot be quantized with row-interleaved quants\n");
-                    printf("---> Changed %s to %s\n", ggml_type_name(new_type), ggml_type_name(working_type));
-                    new_type = working_type;
+                    printf("\n============ %s tensors cannot be quantized with row-interleaved quants\n", tensor->name);
+                    auto next_new_type = change_type_if_necessary(working_type, tensor->ne[0], tensor->ne[1], true);
+                    printf("---> Changed %s to %s\n", ggml_type_name(new_type), ggml_type_name(next_new_type));
+                    if (next_new_type != working_type) ++qs.n_fallback;
+                    new_type = next_new_type;
                 }
             }
 
@@ -1623,6 +2049,262 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             }
         }
 
+        return std::make_pair(quantize, new_type);
+    };
+
+    // decide every tensor before the header is written; an NVFP4_KS or FP8 weight written unchanged keeps its input scale
+    struct tensor_plan {
+        bool quantize = false;
+        ggml_type new_type = GGML_TYPE_COUNT;
+        const llama_model_loader::llama_tensor_weight * input_scale = nullptr;
+        ggml_tensor * nt_cols = nullptr;
+        ggml_tensor * nt_vals = nullptr;
+        int old_cols = -1;
+        int old_vals = -1;
+        bool drop = false;
+    };
+    std::vector<tensor_plan> plan(ml.n_tensors);
+    ggml_context * ctx_nt = nullptr;
+    std::unordered_map<std::string, int> tensor_index;
+    for (int i = 0; i < ml.n_tensors; ++i) tensor_index[ggml_get_name(ml.get_weight(i)->tensor)] = i;
+    for (int i = 0; !params->only_repack && i < ml.n_tensors; ++i) {
+        ggml_tensor * tensor = ml.get_weight(i)->tensor;
+        std::tie(plan[i].quantize, plan[i].new_type) = get_new_type(qs, tensor);
+        const bool keeps = tensor->type == GGML_TYPE_NVFP4_KS || tensor->type == GGML_TYPE_F8_E4M3_KS || tensor->type == GGML_TYPE_F8_E4M3_B128;
+        if (plan[i].quantize && (plan[i].new_type == GGML_TYPE_IQ4_NT || plan[i].new_type == GGML_TYPE_IQ3_NT) && tensor->ne[0] % 128 == 0 && tensor->ne[3] == 1 &&
+            find_imatrix_data(ggml_get_name(tensor), tensor->ne[0]*tensor->ne[2], imatrix_data)) {
+            if (!ctx_nt) {
+                ggml_init_params ip = { 2*ml.n_tensors*ggml_tensor_overhead(), nullptr, true };
+                ctx_nt = ggml_init(ip);
+            }
+            int32_t probe[16];
+            const int k = iqk_nt_exact_columns(find_imatrix_data(ggml_get_name(tensor), tensor->ne[0]*tensor->ne[2], imatrix_data),
+                    tensor->ne[0], probe);
+            plan[i].nt_cols = ggml_new_tensor_2d(ctx_nt, GGML_TYPE_I32, k, tensor->ne[2]);
+            plan[i].nt_vals = ggml_new_tensor_3d(ctx_nt, GGML_TYPE_BF16, tensor->ne[1], k, tensor->ne[2]);
+            ggml_set_name(plan[i].nt_cols, nt_companion_name(ggml_get_name(tensor), ".nt_cols").c_str());
+            ggml_set_name(plan[i].nt_vals, nt_companion_name(ggml_get_name(tensor), ".nt_vals").c_str());
+        }
+        if (plan[i].quantize && (tensor->type == GGML_TYPE_IQ4_NT || tensor->type == GGML_TYPE_IQ3_NT)) {
+            auto ic = tensor_index.find(nt_companion_name(ggml_get_name(tensor), ".nt_cols"));
+            auto iv = tensor_index.find(nt_companion_name(ggml_get_name(tensor), ".nt_vals"));
+            if (ic != tensor_index.end() && iv != tensor_index.end()) {
+                const ggml_tensor * cm = ml.get_weight(ic->second)->tensor;
+                const ggml_tensor * vm = ml.get_weight(iv->second)->tensor;
+                if (cm->type != GGML_TYPE_I32 || (vm->type != GGML_TYPE_BF16 && vm->type != GGML_TYPE_F32) || vm->ne[0] != tensor->ne[1] ||
+                    vm->ne[1] != cm->ne[0] || vm->ne[2] != cm->ne[1] || cm->ne[1] != tensor->ne[2]) {
+                    throw std::runtime_error(format("NT companion tensors of %s have unexpected shapes", ggml_get_name(tensor)));
+                }
+                plan[i].old_cols = ic->second;
+                plan[i].old_vals = iv->second;
+                plan[ic->second].drop = plan[iv->second].drop = true;
+            }
+        }
+        if (plan[i].quantize || !keeps || params->partial_requant) continue;
+        const std::string name = ggml_get_name(tensor);
+        const std::string is_name = name.substr(0, name.rfind('.')) + ".input_scale";
+        for (const auto & w : ml.scale_weights) if (is_name == ggml_get_name(w.tensor)) plan[i].input_scale = &w;
+    }
+
+    // populate the original tensors so we get an initial meta data
+    for (int i = 0; i < ml.n_tensors; ++i) {
+        auto weight = ml.get_weight(i);
+        uint16_t i_split = params->keep_split ? ml.split_no(weight->idx) : 0;
+        struct ggml_tensor * tensor = weight->tensor;
+        if (ctx_outs[i_split] == NULL) {
+            ctx_outs[i_split] = gguf_init_empty();
+        }
+        if (plan[i].drop) continue;
+        gguf_add_tensor(ctx_outs[i_split], tensor);
+        if (plan[i].input_scale) {
+            gguf_add_tensor(ctx_outs[i_split], plan[i].input_scale->tensor);
+        }
+        if (plan[i].nt_cols) {
+            gguf_add_tensor(ctx_outs[i_split], plan[i].nt_cols);
+            gguf_add_tensor(ctx_outs[i_split], plan[i].nt_vals);
+        }
+        if (tensor == output_tensor) {
+            gguf_add_tensor(ctx_outs[i_split], &extra);
+        }
+    }
+
+    // Set split info if needed
+    if (n_split > 1) {
+        int n_tensors_out = 0;
+        if (individual) {
+            // each written shard keeps the tensor count of the whole set, so it can replace the same shard of that set
+            n_tensors_out = n_split - 1;
+            const int kid = gguf_find_key(ml.meta, ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str());
+            if (kid >= 0 && gguf_get_kv_type(ml.meta, kid) == GGUF_TYPE_INT32) {
+                n_tensors_out = gguf_get_val_i32(ml.meta, kid);
+            }
+        } else {
+            for (auto * ctx : ctx_outs) n_tensors_out += gguf_get_n_tensors(ctx);
+        }
+        for (size_t i = 0; i < ctx_outs.size(); ++i) {
+            if (!ctx_outs[i]) continue; // a shard this run does not write (--individual-tensors)
+            gguf_set_val_u16(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_NO).c_str(), i);
+            gguf_set_val_u16(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str(), n_split);
+            gguf_set_val_i32(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), n_tensors_out);
+        }
+        // splits written by a run that kept input scales cannot be completed by --partial-requant, which keeps none
+        for (int i = 0; params->partial_requant && i < n_split; ++i) {
+            char split_path[PATH_MAX] = {0};
+            llama_split_path(split_path, sizeof(split_path), fname_out.c_str(), i, n_split);
+            if (!std::ifstream(split_path)) continue;
+            gguf_context * ctx = gguf_init_from_file(split_path, { /*.no_alloc = */ true, /*.ctx = */ nullptr });
+            const int kid = ctx ? gguf_find_key(ctx, ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) : -1;
+            const int n_existing = kid >= 0 ? gguf_get_val_i32(ctx, kid) : -1;
+            if (ctx) gguf_free(ctx);
+            if (n_existing != n_tensors_out) {
+                throw std::runtime_error(format("%s has %d tensors in its split set, but this run writes %d; "
+                        "remove the existing splits or run without --partial-requant", split_path, n_existing, n_tensors_out));
+            }
+        }
+    }
+
+    int cur_split = -1;
+    std::ofstream fout;
+    std::vector<bool> split_skipped(n_split, false);
+    auto close_ofstream = [&]() {
+        // Write metadata and close file handler
+        if (fout.is_open()) {
+            fout.seekp(0);
+            std::vector<uint8_t> data(gguf_get_meta_size(ctx_outs[cur_split]));
+            gguf_get_meta_data(ctx_outs[cur_split], data.data());
+            fout.write((const char *) data.data(), data.size());
+            fout.close();
+        }
+    };
+    auto new_ofstream = [&](int index) {
+        if (params->dry_run) {
+            return;
+        }
+        cur_split = index;
+        GGML_ASSERT(ctx_outs[cur_split] && "Find uninitialized gguf_context");
+        std::string fname = fname_out;
+        if (params->keep_split) {
+            char split_path[PATH_MAX] = {0};
+            llama_split_path(split_path, sizeof(split_path), fname_out.c_str(), cur_split, n_split);
+            fname = std::string(split_path);
+        }
+
+        if (params->partial_requant) {
+            std::ifstream test_file(fname);
+            if (test_file) {
+                LLAMA_LOG_INFO("%s: split file %s exists, skipping\n", __func__, fname.c_str());
+                split_skipped[cur_split] = true;
+                fout = std::ofstream();
+                return;
+            }
+        }
+
+        if (params->skip_first_shard && cur_split == 0) {
+            LLAMA_LOG_INFO("%s: split file %s skipped because --skip-first-shard is enabled\n", __func__, fname.c_str());
+            split_skipped[cur_split] = true;
+            fout = std::ofstream();
+            return;
+        }
+
+        ensure_output_directory(fname);
+        fout = std::ofstream(fname, std::ios::binary);
+        fout.exceptions(std::ofstream::failbit); // fail fast on write errors
+        const size_t meta_size = gguf_get_meta_size(ctx_outs[cur_split]);
+        // placeholder for the meta data
+        ::zeros(fout, meta_size);
+    };
+
+    std::vector<int32_t> nt_cols_buf;
+    std::vector<ggml_bf16_t> nt_vals_buf;
+    new_ofstream(0);
+    for (int i = 0; i < ml.n_tensors; ++i) {
+        if (plan[i].drop) continue;
+        auto weight = ml.get_weight(i);
+        struct ggml_tensor * tensor = weight->tensor;
+        if (ml.split_no(weight->idx) != cur_split && params->keep_split) {
+            close_ofstream();
+            new_ofstream(ml.split_no(weight->idx));
+        }
+
+        if (params->partial_requant && split_skipped[cur_split]) {
+            const std::string name = ggml_get_name(tensor);
+            gguf_set_tensor_type(ctx_outs[cur_split], name.c_str(), tensor->type);
+            gguf_set_tensor_data(ctx_outs[cur_split], name.c_str(), tensor->data, ggml_nbytes(tensor));
+            continue;
+        }
+
+        std::string name = ggml_get_name(tensor);
+
+        if (!ml.use_mmap) {
+            if (read_data.size() < ggml_nbytes(tensor)) {
+                read_data.resize(ggml_nbytes(tensor));
+            }
+            tensor->data = read_data.data();
+        }
+        ml.load_data_for(tensor);
+
+        LLAMA_LOG_INFO("[%4d/%4d] %36s - [%s], type = %6s, ",
+               ++idx, ml.n_tensors,
+               ggml_get_name(tensor),
+               llama_format_tensor_shape(tensor).c_str(),
+               ggml_type_name(tensor->type));
+
+        enum ggml_type new_type;
+        void * new_data = nullptr;
+        size_t new_size = 0;
+        bool written = false;
+        bool nt_done = false;
+
+        if (params->only_repack) {
+            ggml_type repacked_type = (ggml_type)iqk_repacked_type(tensor);
+            if (splits_merged_pair(model, name, repacked_type)) repacked_type = tensor->type;
+            bool modify = !is_repacked && iqk_should_modify_tensor(tensor);
+            if ((modify || repacked_type != tensor->type) && repack_pattern) {
+                bool found = false;
+                for (auto& r : *repack_pattern) {
+                    std::regex pattern(r);
+                    if (std::regex_search(tensor->name, pattern)) {
+                        found = true; break;
+                    }
+                }
+                if (!found) {
+                    modify = false;
+                    repacked_type = tensor->type;
+                }
+            }
+            if (modify || repacked_type != tensor->type) {
+                new_type = repacked_type;
+                new_size = ggml_nbytes(tensor);
+                if (!params->dry_run) {
+                    if ((int)work.size() < new_size) work.resize(new_size);
+                    new_data = work.data();
+
+                    auto aux_tensor = *tensor;
+                    aux_tensor.data = work.data();
+                    std::memcpy(aux_tensor.data, tensor->data, new_size);
+
+                    if (repacked_type != tensor->type) {
+                        iqk_repack_tensor(&aux_tensor);
+                        GGML_ASSERT(aux_tensor.type == repacked_type);
+                    } else {
+                        bool did_modify = iqk_modify_tensor(&aux_tensor);
+                        GGML_ASSERT(did_modify);
+                    }
+                }
+            }
+            else {
+                new_type = tensor->type;
+                new_size = ggml_nbytes(tensor);
+                new_data = tensor->data;
+            }
+            LLAMA_LOG_INFO("size = %8.3f MB, type = %s\n", new_size/1024.0/1024.0, ggml_type_name(new_type));
+            goto QuantizationDone;
+        }
+
+        bool quantize;
+        quantize = plan[i].quantize;
+        new_type = plan[i].new_type;
+
         if (!quantize) {
             new_type = tensor->type;
             new_data = tensor->data;
@@ -1631,63 +2313,8 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         } else {
             const int64_t nelements = ggml_nelements(tensor);
 
-            const float * imatrix = nullptr;
-            if (imatrix_data) {
-                auto it = imatrix_data->find(tensor->name);
-                if (it == imatrix_data->end()) {
-                    if (auto pos1 = name.find("ffn_up_exps.weight"), pos2 = name.find("ffn_gate_exps.weight"); pos1 != std::string::npos || pos2 != std::string::npos) {
-                        // Merged ffn_up/gate_exps hack
-                        auto pos = pos1 != std::string::npos ? pos1 : pos2;
-                        auto merged_name = name.substr(0, pos) + "ffn_gate_up_exps.weight";
-                        it = imatrix_data->find(merged_name);
-                        if (it == imatrix_data->end()) {
-                            auto up_name = name.substr(0, pos) + "ffn_up_exps.weight";
-                            it = imatrix_data->find(up_name);
-                        }
-                    } else if (auto pos = name.find("ffn_gate_up_exps.weight"); pos != std::string::npos) {
-                        auto not_merged_name = name.substr(0, pos) + "ffn_up_exps.weight";
-                        it = imatrix_data->find(not_merged_name);
-                    } else if (auto pos2 = name.find("ffn_gate.weight"); pos2 != std::string::npos) {
-                        auto up_name = name.substr(0, pos2) + "ffn_up.weight";
-                        it = imatrix_data->find(up_name);
-                    } else {
-                        // MLA hack: most imatrix files floating around the Internet have been computed with standard attention.
-                        //           This means that the imatrix file does not contain data for the *.attn_k_b.weight and *.attn_v_b.weight
-                        //           required by MLA. But the *.attn_v_b.weight tensors "see" the exact same activations as the
-                        //           *.attn_kv_b.weight tensors used in standard attention. Hence, if we find imatrix data for
-                        //           *.attn_kv_b.weight we can use it for *.attn_v_b.weight and vice versa.
-                        std::string name{tensor->name};
-                        static std::array<std::string, 2> alternatives{".attn_v_b.weight", ".attn_kv_b.weight"};
-                        for (int j = 0; j < int(alternatives.size()); ++j) {
-                            if (auto pos = name.find(alternatives[j]); pos != std::string::npos) {
-                                int j1 = (j + 1) % alternatives.size();
-                                auto alternative_name = name.substr(0, pos) + alternatives[j1];
-                                it = imatrix_data->find(alternative_name);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (it == imatrix_data->end()) {
-                    LLAMA_LOG_INFO("\n====== %s: did not find weights for %s\n", __func__, tensor->name);
-                } else {
-                    if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]) {
-                        imatrix = it->second.data();
-                    } else {
-                        LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
-                                int(it->second.size()), int(tensor->ne[0]*tensor->ne[2]), tensor->name);
-
-                        // this can happen when quantizing an old mixtral model with split tensors with a new incompatible imatrix
-                        // this is a significant error and it may be good idea to abort the process if this happens,
-                        // since many people will miss the error and not realize that most of the model is being quantized without an imatrix
-                        // tok_embd should be ignored in this case, since it always causes this warning
-                        if (name != tn(LLM_TENSOR_TOKEN_EMBD, "weight")) {
-                            throw std::runtime_error(format("imatrix size %d is different from tensor size %d for %s",
-                                    int(it->second.size()), int(tensor->ne[0]*tensor->ne[2]), tensor->name));
-                        }
-                    }
-                }
-            }
+            auto imatrix = find_imatrix_data(name, tensor->ne[0]*tensor->ne[2], imatrix_data);
+            auto imatrix_mean = imatrix ? find_imatrix_data(name, tensor->ne[0]*tensor->ne[2], imatrix_mean_data, false) : nullptr;
             if (!params->ignore_imatrix_rules && !imatrix) {
                 bool is_very_low_bpw_quant = new_type == GGML_TYPE_IQ2_XXS    ||
                                              new_type == GGML_TYPE_IQ2_XXS_R4 ||
@@ -1712,11 +2339,17 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             }
 
             int chunk_size_multiplier = 1;
+            bool irf = is_repack_forbidden(name);
             auto [working_type, num_rows] = interleaved_properties(new_type);
-            if (tensor->ne[1] % num_rows != 0) {
-                new_type = working_type;
+            if (tensor->ne[1] % num_rows != 0 || splits_merged_pair(model, name, new_type) || (num_rows > 1 && irf)) {
+                new_type = change_type_if_necessary(working_type, tensor->ne[0], tensor->ne[1], irf);
+                if (new_type != working_type) ++qs.n_fallback;
             } else {
                 chunk_size_multiplier = num_rows;
+            }
+
+            if (new_type == GGML_TYPE_F8_E4M3 || new_type == GGML_TYPE_F8_E4M3_KS || new_type == GGML_TYPE_F8_E4M3_B128) {
+                throw std::runtime_error("F8 types are not quantization targets; use COPY to repack type 43");
             }
 
             LLAMA_LOG_INFO("converting to %s .. ", ggml_type_name(new_type));
@@ -1725,30 +2358,42 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             if (params->dry_run) {
                 new_size = tensor->ne[2] * tensor->ne[1] * ggml_row_size(new_type, tensor->ne[0]);
             } else {
-                float * f32_data;
+                float * f32_data = nullptr;
+
+                const bool is_extra_output = params->extra_output_type != GGML_TYPE_COUNT && tensor == output_tensor;
+                const bool use_slabs = params->slab_size > 0 && !is_extra_output && tensor->type != GGML_TYPE_I2_S && !plan[i].nt_cols && plan[i].old_cols < 0 &&
+                    new_type != GGML_TYPE_Q8_K_R16 && (size_t)nelements*sizeof(float) > params->slab_size;
 
                 if (tensor->type == GGML_TYPE_F32) {
                     f32_data = (float *) tensor->data;
                 } else if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
                     throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
-                } else {
+                } else if (!use_slabs) {
                     llama_tensor_dequantize_internal(tensor, f32_conv_buf, workers, nelements, nthread);
                     f32_data = (float *) f32_conv_buf.data();
+                    if (plan[i].old_cols >= 0) {
+                        nt_restore_exact_values(ml, plan[i].old_cols, plan[i].old_vals, tensor, f32_data);
+                    }
                 }
 
                 auto expected_size = ggml_row_size(new_type, tensor->ne[0])*tensor->ne[1]*tensor->ne[2]*tensor->ne[3];
 
-                if (work.size() < expected_size) { //(size_t)nelements * 4) {
+                if (!use_slabs && work.size() < expected_size) { //(size_t)nelements * 4) {
                     //work.resize(nelements * 4); // upper bound on size
                     work.resize(expected_size); // upper bound on size
                 }
                 new_data = work.data();
 
-                if (params->extra_output_type != GGML_TYPE_COUNT && tensor == output_tensor) {
+                if (use_slabs) {
+                    do_quantize_slabbed(nthread, tensor, new_type, f32_conv_buf, work, fout, imatrix, workers,
+                            new_size, chunk_size_multiplier, params, imatrix_mean);
+                    new_data = work.data();
+                    written = true;
+                } else if (is_extra_output) {
                     auto cur_size = ggml_nbytes(tensor);
                     if (new_type != tensor->type) {
                         do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
-                                new_size, chunk_size_multiplier, params);
+                                new_size, chunk_size_multiplier, params, imatrix_mean);
                         gguf_set_tensor_type(ctx_outs[cur_split], name.c_str(), new_type);
                         gguf_set_tensor_data(ctx_outs[cur_split], name.c_str(), new_data, new_size);
                         fout.write((const char *) new_data, new_size);
@@ -1782,12 +2427,17 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                     fflush(stdout);
 
                     do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
-                        new_size, 1, params);
+                        new_size, 1, params, imatrix_mean);
 
                     name = extra.name;
                 } else {
                     do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
-                            new_size, chunk_size_multiplier, params);
+                            new_size, chunk_size_multiplier, params, imatrix_mean);
+                    if (plan[i].nt_cols) {
+                        GGML_ASSERT(new_type == plan[i].new_type && "NT companion tensors planned, but the type changed");
+                        nt_exact_values(new_type, tensor, f32_data, (const char *)new_data, imatrix, nthread, nt_cols_buf, nt_vals_buf);
+                        nt_done = true;
+                    }
                 }
 
             }
@@ -1804,14 +2454,33 @@ QuantizationDone:;
             gguf_set_tensor_data(ctx_outs[cur_split], name.c_str(), new_data, new_size);
 
             // write tensor data + padding
-            fout.write((const char *) new_data, new_size);
+            if (!written) fout.write((const char *) new_data, new_size);
             zeros(fout, GGML_PAD(new_size, align) - new_size);
+            if (const auto * is = plan[i].input_scale) {
+                std::vector<uint8_t> data(ggml_nbytes(is->tensor));
+                ml.files.at(is->idx)->seek(is->offs, SEEK_SET);
+                ml.files.at(is->idx)->read_raw(data.data(), data.size());
+                fout.write((const char *) data.data(), data.size());
+                zeros(fout, GGML_PAD(data.size(), align) - data.size());
+            }
+            if (plan[i].nt_cols) {
+                GGML_ASSERT(nt_done && nt_cols_buf.size()*sizeof(int32_t) == ggml_nbytes(plan[i].nt_cols) &&
+                            nt_vals_buf.size()*sizeof(ggml_bf16_t) == ggml_nbytes(plan[i].nt_vals));
+                fout.write((const char *) nt_cols_buf.data(), ggml_nbytes(plan[i].nt_cols));
+                zeros(fout, GGML_PAD(ggml_nbytes(plan[i].nt_cols), align) - ggml_nbytes(plan[i].nt_cols));
+                fout.write((const char *) nt_vals_buf.data(), ggml_nbytes(plan[i].nt_vals));
+                zeros(fout, GGML_PAD(ggml_nbytes(plan[i].nt_vals), align) - ggml_nbytes(plan[i].nt_vals));
+            }
+            if (ml.use_mmap) {
+                ml.mappings.at(weight->idx)->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
+            }
         }
     }
     close_ofstream();
     for (auto & c:ctx_outs) {
         gguf_free(c);
     }
+    if (ctx_nt) ggml_free(ctx_nt);
 
     LLAMA_LOG_INFO("%s: model size  = %8.2f MB\n", __func__, total_size_org/1024.0/1024.0);
     LLAMA_LOG_INFO("%s: quant size  = %8.2f MB\n", __func__, total_size_new/1024.0/1024.0);
@@ -1836,3 +2505,374 @@ uint32_t llama_model_quantize(
         return 1;
     }
 }
+
+// ==================================================================================
+static void estimate_imatrix_internal(const std::string & fname_inp,
+        const llama_model_quantize_params * params, std::unordered_map<std::string, std::vector<float>> & new_imatrix,
+        const size_t * tensor_ids) {
+
+    int nthread = params->nthread;
+
+    if (nthread <= 0) {
+        nthread = std::thread::hardware_concurrency();
+    }
+
+    // mmap consistently increases speed Linux, and also increases speed on Windows with
+    // hot cache. It may cause a slowdown on macOS, possibly related to free memory.
+#if defined(__linux__) || defined(_WIN32)
+    constexpr bool use_mmap = true;
+#else
+    constexpr bool use_mmap = false;
+#endif
+
+    llama_model_loader ml(fname_inp, 0, use_mmap, /*check_tensors*/ true, /* repack_tensors */ false,
+            /* use_thp */ false, /* merge_qkv */ false, /* merge_up_gate_exps */ false,
+            /* defer_experts */ false, nullptr, nullptr, tensor_ids);
+    ml.init_mappings(false); // no prefetching
+
+    llama_model model;
+    try {
+        llm_load_arch(ml, model);
+    } catch(const std::exception & e) {
+        LLAMA_LOG_WARN("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX %s\n", e.what());
+    }
+    try {
+        llm_load_hparams(ml, model, true);
+    } catch(const std::exception & e) {
+        LLAMA_LOG_WARN("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX %s\n", e.what());
+    }
+
+    auto imatrix_data = static_cast<const std::unordered_map<std::string, std::vector<float>>*>(params->imatrix);
+    if (imatrix_data) {
+        LLAMA_LOG_INFO("================================ Have weights data with %d entries\n",int(imatrix_data->size()));
+        // check imatrix for nans or infs
+        for (const auto & kv : *imatrix_data) {
+            for (float f : kv.second) {
+                if (!std::isfinite(f)) {
+                    throw std::runtime_error(format("imatrix contains non-finite value %f\n", f));
+                }
+            }
+        }
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(nthread);
+
+    std::vector<no_init<uint8_t>> read_data;
+    std::vector<no_init<uint8_t>> work;
+    std::vector<no_init<float>> f32_conv_buf;
+
+    uint16_t n_split = 1;
+    // Assume split index is continuous
+    if (params->keep_split) {
+        for (int i = 0; i < ml.n_tensors; ++i) {
+            n_split = std::max(uint16_t(ml.get_weight(i)->idx+1), n_split);
+        }
+    }
+
+    struct tensor_sums {
+        std::vector<float> sum_c;
+        std::vector<float> sum_r;
+    };
+
+    std::unordered_map<std::string, tensor_sums> sum_map;
+
+    for (int i = 0; i < ml.n_tensors; ++i) {
+        auto weight = ml.get_weight(i);
+        struct ggml_tensor * tensor = weight->tensor;
+
+        std::string name = ggml_get_name(tensor);
+
+        if (is_repack_forbidden(name)) {
+            // We do not want to spend time estimating an imatrix for token embeddings,
+            // per layer embeddings, engrams, etc.
+            continue;
+        }
+
+        if (!ml.use_mmap) {
+            if (read_data.size() < ggml_nbytes(tensor)) {
+                read_data.resize(ggml_nbytes(tensor));
+            }
+            tensor->data = read_data.data();
+        }
+        ml.load_data_for(tensor);
+
+        bool quantize = tensor->type != GGML_TYPE_I32 &&
+                        tensor->type != GGML_TYPE_I64 &&
+                        tensor->type != GGML_TYPE_I16 &&
+                        tensor->type != GGML_TYPE_BF16_R16 &&
+                        tensor->type != GGML_TYPE_I8; // i.e., do not quantize tensors holding int values
+
+        // This used to be a regex, but <regex> has an extreme cost to compile times.
+        quantize &= name.rfind("weight") == name.size() - 6; // ends with 'weight'?
+
+        // quantize only 2D and 3D tensors (experts)
+        quantize &= (ggml_n_dims(tensor) >= 2);
+
+        // do not quantize norm tensors
+        quantize &= name.find("_norm.weight") == std::string::npos;
+
+        // do not quantize expert gating tensors
+        // NOTE: can't use LLM_TN here because the layer number is not known
+        if (name.find("ffn_gate_inp.weight") != std::string::npos) {
+            if (params->ffn_gate_inp_type == GGML_TYPE_COUNT || params->ffn_gate_inp_type == tensor->type) {
+                quantize = false;
+            }
+        }
+
+        // do not quantize positional embeddings and token types (BERT)
+        quantize &= name != LLM_TN(model.arch)(LLM_TENSOR_POS_EMBD,    "weight");
+        quantize &= name != LLM_TN(model.arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
+
+        // do not quantize Mamba's small yet 2D weights
+        // NOTE: can't use LLM_TN here because the layer number is not known
+        quantize &= name.find("ssm_conv1d")        == std::string::npos;
+        quantize &= name.find("shortconv.conv")     == std::string::npos;
+        quantize &= name.find("ple_conv1d")        == std::string::npos;
+        quantize &= name.find("ssm_x.weight")      == std::string::npos;
+        quantize &= name.find("ssm_dt.weight")     == std::string::npos;
+
+        // do not quantize relative position bias (T5)
+        quantize &= name.find("attn_rel_b.weight") == std::string::npos;
+
+        // do not quantize the mHC projection weights
+        if (model.arch == LLM_ARCH_XING4_0 || model.arch == LLM_ARCH_SENSENOVA_LOOP) {
+            quantize &= name.find("hc_attn_fn.weight") == std::string::npos;
+            quantize &= name.find("hc_ffn_fn.weight")  == std::string::npos;
+        }
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            quantize &= name.find("hc_") == std::string::npos;
+        }
+
+        if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+            quantize &= name.find("_conv.weight")  == std::string::npos;
+            quantize &= name.find("_clip.weight")  == std::string::npos;
+            quantize &= name.find("attn_rel_bias") == std::string::npos;
+            quantize &= name.find("_res_query.weight") == std::string::npos;
+            // loop_* is covered by the generic guard below
+        }
+        // Keep cross-pass adapters in FP32.
+        if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
+            quantize &= name.find(".loop_") == std::string::npos && name.rfind("loop_", 0) != 0;
+        }
+        quantize &= name.rfind("decision.", 0) != 0;
+
+        // Dory: raw learned per-channel nGPT scales and residual rates must stay unquantized
+        if (model.arch == LLM_ARCH_DORY) {
+            quantize &= name.find("output_scale.weight")    == std::string::npos;
+            quantize &= name.find("attn_qk_scale.weight")   == std::string::npos;
+            quantize &= name.find("attn_gate_scale.weight") == std::string::npos;
+            quantize &= name.find("ffn_gate_scale.weight")  == std::string::npos;
+            quantize &= name.find("ffn_up_scale.weight")    == std::string::npos;
+            quantize &= name.find("residual_alpha.weight")  == std::string::npos;
+        }
+
+        if (quantize) {
+            LLAMA_LOG_INFO("Working on %s\n", name.c_str());
+
+            const int64_t nelements = ggml_nelements(tensor);
+
+            float * f32_data = nullptr;
+
+            if (tensor->type == GGML_TYPE_F32) {
+                f32_data = (float *) tensor->data;
+            } else if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
+                throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
+            } else {
+                llama_tensor_dequantize_internal(tensor, f32_conv_buf, workers, nelements, nthread);
+                f32_data = (float *) f32_conv_buf.data();
+            }
+
+            std::vector<float> sum_c(tensor->ne[0]*tensor->ne[2], 0), sum_r(tensor->ne[1]*tensor->ne[2]);
+            std::memset(sum_c.data(), 0, tensor->ne[0]*tensor->ne[2]*sizeof(float));
+            auto result_c = sum_c.data();
+            auto result_r = sum_r.data();
+            for (int i02 = 0; i02 < int(tensor->ne[2]); ++i02) {
+                auto values = f32_data + i02*tensor->ne[0]*tensor->ne[1];
+                for (int row = 0; row < int(tensor->ne[1]); ++row) {
+                    float sum = 0;
+                    for (int j = 0; j < int(tensor->ne[0]); ++j) {
+                        float v2 = values[j]*values[j];
+                        result_c[j] += values[j]*values[j];
+                        sum += v2;
+                    }
+                    result_r[row] = sum;
+                    values += tensor->ne[0];
+                }
+                double sum_c = 0, sum_r = 0;
+                for (int j = 0; j < int(tensor->ne[0]); ++j) sum_c += double(result_c[j]);
+                for (int j = 0; j < int(tensor->ne[1]); ++j) sum_r += double(result_r[j]);
+                sum_c /= tensor->ne[0];
+                sum_r /= tensor->ne[1];
+                if (sum_c > 0) {
+                    float norm = float(1./sum_c);
+                    for (int j = 0; j < int(tensor->ne[0]); ++j) result_c[j] = 2.0f + result_c[j]*norm;
+                }
+                if (sum_r > 0) {
+                    float norm = float(1./sum_r);
+                    for (int j = 0; j < int(tensor->ne[1]); ++j) result_r[j] *= norm;
+                }
+                result_c += tensor->ne[0];
+                result_r += tensor->ne[1];
+            }
+            auto & entry = sum_map[std::move(name)];
+            entry.sum_c = std::move(sum_c);
+            entry.sum_r = std::move(sum_r);
+        }
+
+        if (ml.use_mmap) {
+            ml.mappings.at(weight->idx)->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
+        }
+    }
+
+    LLAMA_LOG_INFO("============== Have %d entries in sum map\n", int(sum_map.size()));
+
+    auto check_up_gate = [&sum_map] (const std::string & name, std::vector<float> & values,
+            const std::string & name_part, const std::string & other_name_part) {
+        if (auto pos = name.find(name_part); pos != std::string::npos) {
+            auto other_name = name.substr(0, pos) + other_name_part;
+            if (auto it = sum_map.find(other_name); it != sum_map.end()) {
+                LLAMA_LOG_INFO("Combining %s and %s\n", name.c_str(), other_name.c_str());
+                GGML_ASSERT(values.size() == it->second.sum_c.size());
+                for (int j = 0; j < int(values.size()); ++j) values[j] *= it->second.sum_c[j];
+                return true;
+            }
+        }
+        return false;
+    };
+    auto check_ugd = [&sum_map] (const std::string & name, std::vector<float> & values,
+            const std::string & name_part, const std::string & other_name_part_ug, const std::string & other_name_part_d) {
+        if (auto pos = name.find(name_part); pos != std::string::npos) {
+            auto other_name_ug = name.substr(0, pos) + other_name_part_ug;
+            auto other_name_d  = name.substr(0, pos) + other_name_part_d;
+            if (auto it = sum_map.find(other_name_ug), it_d = sum_map.find(other_name_d); it != sum_map.end() && it_d != sum_map.end()) {
+                LLAMA_LOG_INFO("Combining %s and %s and %s\n", name.c_str(), other_name_ug.c_str(), other_name_d.c_str());
+                GGML_ASSERT(values.size() == it->second.sum_c.size());
+                GGML_ASSERT(values.size() == it_d->second.sum_r.size());
+                for (int j = 0; j < int(values.size()); ++j) values[j] *= it->second.sum_c[j] * (2.0f + it_d->second.sum_r[j]);
+                return true;
+            }
+        }
+        return false;
+    };
+    auto check_down = [&sum_map] (const std::string & name, std::vector<float> & values, const std::string & name_part,
+            const std::string & other_name_part1, const std::string & other_name_part2) {
+        if (auto pos = name.find(name_part); pos != std::string::npos) {
+            auto other_name_u = name.substr(0, pos) + other_name_part1;
+            auto other_name_g = name.substr(0, pos) + other_name_part2;
+            if (auto itu = sum_map.find(other_name_u), itg = sum_map.find(other_name_g); itu != sum_map.end() && itg != sum_map.end()) {
+                GGML_ASSERT(values.size() == itu->second.sum_r.size());
+                GGML_ASSERT(values.size() == itg->second.sum_r.size());
+                LLAMA_LOG_INFO("Combining %s and %s, %s\n", name.c_str(), other_name_u.c_str(), other_name_g.c_str());
+                for (int j = 0; j < int(values.size()); ++j) {
+                    values[j] *= (8.0f * itu->second.sum_r[j] * itg->second.sum_r[j] + 1.0f);
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (auto & [name, sums] : sum_map) {
+        auto & values = new_imatrix[name];
+        values = sums.sum_c;
+        auto imatrix = find_imatrix_data(name, values.size(), imatrix_data);
+        bool check = true;
+        // It looks like for dense FFN it is better to not fully couple the impartance
+        check = check && !check_up_gate(name, values, "ffn_up.weight", "ffn_gate.weight");
+        check = check && !check_up_gate(name, values, "ffn_gate.weight", "ffn_up.weight");
+        //check = check && !check_ugd (name, values, "ffn_up.weight", "ffn_gate.weight", "ffn_down.weight");
+        //check = check && !check_ugd (name, values, "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight");
+        check = check && !check_down(name, values, "ffn_down.weight", "ffn_up.weight", "ffn_gate.weight");
+
+        // It looks like for MoE FFN it is better to fully couple the impartance
+        //check = check && !check_up_gate(name, values, "ffn_up_exps.weight", "ffn_gate_exps.weight");
+        //check = check && !check_up_gate(name, values, "ffn_gate_exps.weight", "ffn_up_exps.weight");
+        check = check && !check_ugd (name, values, "ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_down_exps.weight");
+        check = check && !check_ugd (name, values, "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight");
+        check = check && !check_down(name, values, "ffn_down_exps.weight", "ffn_up_exps.weight", "ffn_gate_exps.weight");
+
+        check = check && !check_up_gate(name, values, "attn_k.weight", "attn_q.weight");
+        check = check && !check_up_gate(name, values, "attn_q.weight", "attn_k.weight");
+
+        if (auto pos = name.find(".attn_v.weight"); pos != std::string::npos) {
+            check = false;
+            auto other_name_k = name.substr(0, pos) + ".attn_k.weight";
+            auto other_name_q = name.substr(0, pos) + ".attn_q.weight";
+            if (auto itk = sum_map.find(other_name_k), itq = sum_map.find(other_name_q); itk != sum_map.end() && itq != sum_map.end()) {
+                LLAMA_LOG_INFO("Combining %s and %s, %s\n", name.c_str(), other_name_k.c_str(), other_name_q.c_str());
+                if (values.size() == itk->second.sum_c.size()) {
+                    for (int j = 0; j < int(values.size()); ++j) values[j] *= itk->second.sum_c[j];
+                }
+                if (values.size() == itq->second.sum_c.size()) {
+                    for (int j = 0; j < int(values.size()); ++j) values[j] *= itq->second.sum_c[j];
+                }
+            }
+        }
+
+        if (auto pos = name.find(".ssm_out.weight"); pos != std::string::npos) {
+            check = false;
+            if (!imatrix) {
+                auto other_name = name.substr(0, pos) + ".attn_qkv.weight";
+                if (auto it = sum_map.find(other_name); it != sum_map.end() && values.size() <= it->second.sum_r.size()) {
+                    LLAMA_LOG_INFO("Combining %s and %s\n", name.c_str(), other_name.c_str());
+                    for (int j = 0; j < int(values.size()); ++j) values[j] *= (2.0f + it->second.sum_r[j]);
+                }
+            }
+        }
+
+        if (imatrix) {
+            double sum1 = 0, sum2 = 0;
+            for (int j = 0; j < int(values.size()); ++j) sum1 += (double)imatrix[j];
+            for (int j = 0; j < int(values.size()); ++j) sum2 += (double)values[j];
+            if (sum1 > 0 && sum2 > 0) {
+                float norm = float(0.125*sum1/sum2);
+                for (int j = 0; j < int(values.size()); ++j) values[j] = imatrix[j] + norm*values[j];
+            }
+        }
+    }
+}
+
+uint32_t llama_compute_analytical_imatrix(
+            const char * fname_inp,
+            const char * fname_out,
+            const llama_model_quantize_params * params) {
+
+    ensure_output_directory(fname_out);
+
+    std::unordered_map<std::string, std::vector<float>> new_imatrix;
+    try {
+        estimate_imatrix_internal(fname_inp, params, new_imatrix);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
+        return 1;
+    }
+
+    int ncall = 1;
+    std::ofstream out(fname_out, std::ios::binary);
+    int n_entries = new_imatrix.size();
+    out.write((const char *) &n_entries, sizeof(n_entries));
+    for (const auto & [name, values] : new_imatrix) {
+        printf("Writing data for %s: %d elements\n", name.c_str(), int(values.size()));
+        int len = name.size();
+        out.write((const char *) &len, sizeof(len));
+        out.write(name.c_str(), len);
+        out.write((const char *) &ncall, sizeof(ncall));
+        int nval = values.size();
+        out.write((const char *) &nval, sizeof(nval));
+        if (nval > 0) {
+            out.write((const char*)values.data(), nval*sizeof(float));
+        }
+    }
+
+    out.write((const char *) &ncall, sizeof(ncall));
+    std::string dum{"analytic"};
+    int len = dum.size();
+    out.write((const char *) &len, sizeof(len));
+    out.write(dum.c_str(), len);
+
+    LLAMA_LOG_INFO("\n\nWrote imatrix data with %d entries to %s\n\n", int(new_imatrix.size()), fname_out);
+
+    return 0;
+}
+

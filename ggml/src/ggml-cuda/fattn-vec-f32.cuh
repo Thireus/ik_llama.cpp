@@ -6,6 +6,7 @@
 //
 
 #include "common.cuh"
+#include "fattn-rel-bias-col.cuh"
 #include "fattn-vec-common.cuh"
 
 // Currently llvm with the amdgcn target does not support unrolling loops
@@ -14,7 +15,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
-template<int Dk, int Dv, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // Dk, Dv == K-, V-head size
+template<int Dk, int Dv, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool use_rel_bias> // Dk, Dv == K-, V-head size
 #ifndef GGML_USE_HIP
 __launch_bounds__(Dk, 1)
 #endif // GGML_USE_HIP
@@ -24,6 +25,7 @@ static __global__ void flash_attn_vec_ext_f32(
         const char * __restrict__ V,
         const char * __restrict__ mask,
         const char * __restrict__ sinks,
+        const fattn_rel_bias rel_bias,
         const int2 * __restrict__ KV_min_max,
         float      * __restrict__ dst,
         float2     * __restrict__ dst_meta,
@@ -209,6 +211,12 @@ static __global__ void flash_attn_vec_ext_f32(
     const int k_VKQ_max = KV_min_max ? KV_min_max[sequence*gridDim.x + blockIdx.x].y : ne11;
     const int first_y = KV_min_max ? KV_min_max[sequence*gridDim.x + blockIdx.x].x : 0;
 
+    __shared__ float bias_shared[use_rel_bias ? ncols*Dk : 1];
+    fattn_rel_bias_column rb_col[ncols];
+    if constexpr (use_rel_bias) {
+        fattn_rel_bias_cols(rel_bias, rb_col, ic0, 1, ne01, head);
+    }
+
     K     += (first_y + blockIdx.y*Dk) * nb11;
     V     += (first_y + blockIdx.y*Dk) * nb21;
     maskh += (first_y + blockIdx.y*Dk);
@@ -223,6 +231,11 @@ static __global__ void flash_attn_vec_ext_f32(
             for (int j = 0; j < ncols; ++j) {
                 maskf_shared[j*Dk + tid] = slope*__half2float(maskh[j*ne11 + tid]);
             }
+        }
+        if constexpr (use_rel_bias) {
+            fattn_rel_bias_fill_tile(rel_bias, rb_col, k_VKQ_0, Dk, bias_shared, Dk, tid, Dk);
+        }
+        if (use_rel_bias || mask) {
             __syncthreads();
         }
 
@@ -250,6 +263,10 @@ static __global__ void flash_attn_vec_ext_f32(
                 }
 
                 sum += maskf_shared[j*Dk + i_KQ];
+
+                if constexpr (use_rel_bias) {
+                    sum += bias_shared[j*Dk + i_KQ];
+                }
 
                 kqmax_new_arr[j] = fmaxf(kqmax_new_arr[j], sum);
 
@@ -378,10 +395,10 @@ static __global__ void flash_attn_vec_ext_f32(
 #pragma clang diagnostic pop
 #endif // __clang__
 
-template <int Dk, int Dv, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+template <int Dk, int Dv, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool use_rel_bias>
 void ggml_cuda_flash_attn_ext_vec_f32_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     constexpr int nwarps = Dk/WARP_SIZE;
-    fattn_kernel_t fattn_kernel = flash_attn_vec_ext_f32<Dk, Dv, cols_per_block, type_K, type_V, use_logit_softcap>;
+    fattn_kernel_t fattn_kernel = flash_attn_vec_ext_f32<Dk, Dv, cols_per_block, type_K, type_V, use_logit_softcap, use_rel_bias>;
     constexpr bool need_f16_K = (Dk != 128 && Dk != 256) && type_K == GGML_TYPE_F16;
     constexpr bool need_f16_V = (Dv != 64 && Dv != 128 && Dv != 256) && type_V == GGML_TYPE_F16;
     constexpr size_t nbytes_shared = 0;
@@ -389,6 +406,19 @@ void ggml_cuda_flash_attn_ext_vec_f32_case_impl(ggml_backend_cuda_context & ctx,
     // granularity. Passing Dv=512 asserts n_kv % 512 == 0, which fails for odd multiples of 256.
     constexpr int kq_row_granularity = (Dv == 512) ? FATTN_KQ_STRIDE : Dv;
     launch_fattn<Dv, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, kq_row_granularity, need_f16_K, need_f16_V);
+}
+
+template <int Dk, int Dv, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+void ggml_cuda_flash_attn_ext_vec_f32_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if constexpr (Dk == 128 && Dv == 128) {
+        if (dst->src[6]) {
+            ggml_cuda_flash_attn_ext_vec_f32_case_impl<Dk, Dv, cols_per_block, type_K, type_V, use_logit_softcap, true>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_vec_f32_case_impl<Dk, Dv, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+        }
+    } else {
+        ggml_cuda_flash_attn_ext_vec_f32_case_impl<Dk, Dv, cols_per_block, type_K, type_V, use_logit_softcap, false>(ctx, dst);
+    }
 }
 
 template <int Dk, int Dv, ggml_type type_K, ggml_type type_V>
@@ -442,7 +472,14 @@ void ggml_cuda_flash_attn_ext_vec_f32_case(ggml_backend_cuda_context & ctx, ggml
         return;
     }
 
+#if defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
+    // both logit_softcap variants of the 8 column kernel in one module overflow the 16 bit branch
+    // offset of the AMDGPU backend, but only for this instance. Any block width covers any
+    // Q->ne[1], see the single column NVIDIA case above
+    constexpr int cols_per_block = (Dk == 128 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) ? 4 : 8;
+#else
     constexpr int cols_per_block = 8;
+#endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__)
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
         ggml_cuda_flash_attn_ext_vec_f32_case_impl<Dk, Dv, cols_per_block, type_K, type_V, use_logit_softcap>(ctx, dst);
@@ -511,6 +548,9 @@ extern DECL_FATTN_VEC_F32_CASE(128, GGML_TYPE_F16,  GGML_TYPE_F16);
 
 extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_F16,  GGML_TYPE_F16);
 extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_Q4_0,   GGML_TYPE_Q4_0);
+extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL);
+extern DECL_FATTN_VEC_F32_CASE(256, GGML_TYPE_Q6_0,   GGML_TYPE_Q5_0);
 
 extern DECL_FATTN_VEC_F32_CASE_DKDV(192, 128, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_VEC_F32_CASE_DKDV(192, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);

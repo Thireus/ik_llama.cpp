@@ -133,7 +133,8 @@ struct common_chat_msg_diff {
     common_chat_tool_call tool_call_delta;
 
     static std::vector<common_chat_msg_diff> compute_diffs(const common_chat_msg & msg_prv,
-                                                           const common_chat_msg & msg_new);
+                                                           const common_chat_msg & msg_new,
+                                                           bool reasoning_may_reclassify = true);
 
     bool operator==(const common_chat_msg_diff & other) const {
         return content_delta == other.content_delta && tool_call_index == other.tool_call_index &&
@@ -161,6 +162,8 @@ enum common_chat_format {
     COMMON_CHAT_FORMAT_PEG_NATIVE,
     COMMON_CHAT_FORMAT_PEG_GEMMA4,
     COMMON_CHAT_FORMAT_PEG_MINIMAX_M3,
+    COMMON_CHAT_FORMAT_PEG_K2_HORIZON,
+    COMMON_CHAT_FORMAT_PEG_MUSE_GLIMMER,
 
     COMMON_CHAT_FORMAT_COUNT,  // Not a format, just the # formats
 };
@@ -233,6 +236,7 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
 
 bool        common_chat_templates_was_explicit(const struct common_chat_templates * tmpls);
 std::string common_chat_templates_source(const struct common_chat_templates * tmpls, const std::string & variant = "");
+const common_chat_template & common_chat_templates_select(const struct common_chat_templates * tmpls, bool has_tools);
 
 struct common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                       const struct common_chat_templates_inputs & inputs);

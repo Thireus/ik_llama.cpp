@@ -2,12 +2,15 @@
 #include "llama-hparams.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
+#include "llama-spec-features-dflash.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 
-#define LLAMA_MAX_EXPERTS 512  // Qwen3 Next
+#define LLAMA_MAX_EXPERTS 1024
 
 static const std::map<llama_rope_scaling_type, const char *> LLAMA_ROPE_SCALING_TYPES = {
     { LLAMA_ROPE_SCALING_TYPE_NONE,   "none"   },
@@ -103,6 +106,17 @@ static bool load_dflash_target_layer_ids(
     return true;
 }
 
+static void llama_hparams_normalize_dflash_target_layer_ids(llama_hparams & hparams, [[maybe_unused]] const char * model_kind) {
+    for (uint32_t i = 0; i < hparams.dflash_n_target_layers; ++i) {
+        if (hparams.dflash_target_layer_ids[i] == 0) {
+            // 0 marks the final output norm rather than an execution layer
+            hparams.dflash_target_layer_ids[i] = (uint32_t) LLAMA_DFLASH_FINAL_LAYER_ID;
+            continue;
+        }
+        --hparams.dflash_target_layer_ids[i];
+    }
+}
+
 static void validate_dflash_hparams(llama_hparams & hparams, llm_arch arch) {
     if (hparams.dflash_block_size <= 1) {
         throw std::runtime_error(format("%s: dflash block_size must be > 1", llama_model_arch_name(arch)));
@@ -154,6 +168,20 @@ void llm_load_hparams(
     // get hparams kv
     ml.get_key(LLM_KV_VOCAB_SIZE, hparams.n_vocab, false) || ml.get_arr_n(LLM_KV_TOKENIZER_LIST, hparams.n_vocab, !ignore_vocab);
 
+    if (model.arch == LLM_ARCH_INKLING2_LOOP && hparams.n_layer > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error("Inkling block count exceeds the supported layer count");
+    }
+    if (model.arch == LLM_ARCH_DFLASH2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+        uint32_t valid_vocab;
+        if (ml.get_key(LLM_KV_VOCAB_SIZE_UNPADDED, valid_vocab, model.arch == LLM_ARCH_INKLING2_LOOP)) {
+            if (valid_vocab == 0 || valid_vocab > hparams.n_vocab) {
+                throw std::runtime_error("invalid unpadded vocabulary size");
+            }
+            hparams.n_vocab_model = hparams.n_vocab;
+            hparams.n_vocab = valid_vocab;
+        }
+    }
+
     // everything past this point is not vocab-related
     if (hparams.vocab_only) {
         return;
@@ -166,7 +194,14 @@ void llm_load_hparams(
         hparams.n_embd_out = hparams.n_embd;
     }
     ml.get_key(LLM_KV_EXPERT_COUNT,      hparams.n_expert,      false);
-    ml.get_key(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used, false);
+    // expert_used_count may be a scalar OR a per-layer array (Nemotron "Puzzle");
+    // get_key() throws on a type mismatch, so read the array form directly
+    ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer, false);
+    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+        if (hparams.n_expert_used_arr[i] > hparams.n_expert_used) {
+            hparams.n_expert_used = hparams.n_expert_used_arr[i];
+        }
+    }
 
     GGML_ASSERT(hparams.n_expert <= LLAMA_MAX_EXPERTS);
     GGML_ASSERT(hparams.n_expert_used <= hparams.n_expert);
@@ -181,6 +216,7 @@ void llm_load_hparams(
     std::fill(hparams.n_head_kv_arr.begin(), hparams.n_head_kv_arr.end(), 0);
     std::fill(hparams.n_ff_arr.begin(),      hparams.n_ff_arr.end(),      0);
     std::fill(hparams.swa_layers.begin(),    hparams.swa_layers.end(),    0);
+    std::fill(hparams.rope_pattern.begin(),  hparams.rope_pattern.end(),  1);
     std::fill(hparams.recurrent_layer_arr.begin(), hparams.recurrent_layer_arr.end(), false);
 
     ml.get_key_or_arr(LLM_KV_FEED_FORWARD_LENGTH,  hparams.n_ff_arr,   hparams.n_layer, false);
@@ -260,6 +296,46 @@ void llm_load_hparams(
 
     // arch-specific KVs
     switch (model.arch) {
+        case LLM_ARCH_K2_HORIZON:
+            {
+                // Common attention
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                // MoVA (Mixture-of-Values Attention) — optional for dense models
+                ml.get_key(LLM_KV_ATTENTION_GROUPNORM_GROUPS,   hparams.n_norm_groups);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_EXPERT_COUNT,      hparams.n_value_expert, false);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_EXPERT_USED_COUNT, hparams.n_value_expert_used, false);
+                if (hparams.n_value_expert > 0) {
+                    hparams.f_norm_group_eps = hparams.f_norm_rms_eps;
+                }
+
+                // MoE expert FFN params
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+
+                // Dense/MoE layer split
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT, hparams.n_layer_dense_lead, false);
+
+                // Model type detection
+                if (hparams.n_expert > 0) {
+                    // MoE variant
+                    switch (hparams.n_layer) {
+                        case 48: model.type = e_model::MODEL_36B_A4B; break;
+                        default: model.type = e_model::MODEL_UNKNOWN;
+                    }
+                } else {
+                    // Dense variant
+                    switch (hparams.n_layer) {
+                        case 28: model.type = e_model::MODEL_1B; break;
+                        case 36: model.type = hparams.n_embd == 2560 ? e_model::MODEL_4B : e_model::MODEL_7B; break;
+                        default: model.type = e_model::MODEL_UNKNOWN;
+                    }
+                }
+            } break;
         case LLM_ARCH_LLAMA:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -285,6 +361,177 @@ void llm_load_hparams(
                     }
                 }
             } break;
+        case LLM_ARCH_NANBEIGE:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_NUM_LOOPS,            hparams.n_loops,              false);
+                ml.get_key(LLM_KV_SKIP_LOOP_FINAL_NORM, hparams.skip_loop_final_norm, false);
+
+                // n_layer is switched to n_layer_all once the tensors are created.
+                GGML_ASSERT(hparams.n_loops >= 1);
+                if (hparams.n_loops > 1) {
+                    // size_t to avoid wrapping the product for a malformed file.
+                    GGML_ASSERT((size_t) hparams.n_layer * (size_t) hparams.n_loops <= (size_t) LLAMA_MAX_LAYERS);
+                    hparams.n_layer_phys = hparams.n_layer;
+                    hparams.loop_start   = 0;
+                    hparams.loop_end     = hparams.n_layer;
+                    hparams.n_layer_all  = (uint32_t) ((size_t) hparams.n_layer * (size_t) hparams.n_loops);
+                }
+
+                switch (hparams.n_layer) {
+                    case 22: model.type = e_model::MODEL_3B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_DORY:
+            {
+                // Dory is a looped nGPT stack: physical modules alternate attention (even) and
+                // MLP (odd); the recurrent group shares weights across passes but owns a KV slot
+                // per visit. It has no LayerNorm/RMSNorm, so the eps hparams carry the nGPT fold
+                // constants init_std and alpha_init instead.
+                ml.get_key("dory.init_std",   hparams.f_norm_eps);
+                ml.get_key("dory.alpha_init", hparams.f_norm_rms_eps);
+                if (!(hparams.f_norm_eps > 0.0f)) {
+                    throw std::runtime_error("dory: init_std must be > 0");
+                }
+
+                uint32_t n_input = 0, n_recurrent = 0, n_output = 0;
+                ml.get_key("dory.input_layer_count",     n_input);
+                ml.get_key("dory.recurrent_layer_count", n_recurrent);
+                ml.get_key("dory.output_layer_count",    n_output);
+                ml.get_key("dory.num_loops",             hparams.n_loops);
+
+                // sliding modules use freq_base_2; full-attention modules use freq_base
+                ml.get_key("dory.rope.freq_base_2", hparams.rope_freq_base_train_swa, false);
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                if (hparams.n_swa == 0) {
+                    throw std::runtime_error("dory: sliding_window must be > 0");
+                }
+
+                const uint32_t n_phys = hparams.n_layer; // block_count counts physical modules
+                if (hparams.n_loops < 1 || n_input == 0 || n_recurrent == 0 ||
+                        n_input + n_recurrent + n_output != n_phys || n_phys % 2 != 0) {
+                    throw std::runtime_error("dory: invalid input/recurrent/output module counts");
+                }
+                hparams.loop_start = n_input;
+                hparams.loop_end   = n_input + n_recurrent;
+
+                // layer_pattern: one char per attention module ('S' sliding, '*' full, '-' MLP),
+                // mapped to even physical indices.
+                std::string pattern;
+                ml.get_key("dory.layer_pattern", pattern, false);
+                const uint32_t n_attn = n_phys / 2;
+                if (!pattern.empty()) {
+                    std::vector<char> entries;
+                    for (char c : pattern) {
+                        if (c != '-') {
+                            entries.push_back(c);
+                        }
+                    }
+                    if (entries.size() != n_attn) {
+                        throw std::runtime_error("dory: layer_pattern length mismatch");
+                    }
+                    for (uint32_t ia = 0; ia < n_attn; ++ia) {
+                        if (entries[ia] != 'S' && entries[ia] != '*') {
+                            throw std::runtime_error("dory: layer_pattern entries must be 'S' or '*'");
+                        }
+                        hparams.swa_layers[2*ia] = entries[ia] == 'S' ? 1 : 0;
+                    }
+                } else {
+                    // default: full attention on every fourth attention module
+                    for (uint32_t ia = 0; ia < n_attn; ++ia) {
+                        hparams.swa_layers[2*ia] = ia % 4 == 3 ? 0 : 1;
+                    }
+                }
+                bool any_swa = false;
+                for (uint32_t i = 0; i < n_phys; ++i) {
+                    any_swa |= hparams.swa_layers[i] != 0;
+                }
+                if (!any_swa) {
+                    throw std::runtime_error("dory: no sliding-window module");
+                }
+
+                // expand loop passes into KV cache slots; weights remain shared
+                const uint64_t slots = (uint64_t) n_phys + (uint64_t) (hparams.n_loops - 1) * n_recurrent;
+                if (slots > LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error("dory: cache slots exceed LLAMA_MAX_LAYERS");
+                }
+                hparams.n_layer_phys = n_phys;
+                hparams.n_layer_all  = (uint32_t) slots;
+                hparams.skip_loop_final_norm = true; // Dory applies its own L2Norm between passes
+
+                model.type = n_phys == 72 ? e_model::MODEL_4B : e_model::MODEL_UNKNOWN;
+            } break;
+        case LLM_ARCH_INKLING2_LOOP:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                ml.get_key(LLM_KV_SHORTCONV_L_CACHE, hparams.n_shortconv_l_cache);
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING, hparams.f_final_logit_softcapping);
+                ml.get_key(LLM_KV_ATTN_RES_BLOCK_SIZE, hparams.attn_res_block_size);
+                ml.get_key(LLM_KV_ATTENTION_RELATIVE_LENGTH, hparams.n_relative);
+                ml.get_key(LLM_KV_ATTENTION_RELATIVE_EXTENT, hparams.n_relative_extent);
+                ml.get_key(LLM_KV_ATTENTION_QK_CLIP, hparams.f_qk_clip);
+                ml.get_key(LLM_KV_ATTENTION_RELATIVE_CLIP, hparams.f_relative_clip);
+                ml.get_key(LLM_KV_ATTENTION_LOG_SCALE_FLOOR, hparams.n_log_scale_floor);
+                ml.get_key(LLM_KV_ATTENTION_LOG_SCALE_ALPHA, hparams.f_log_scale_alpha);
+                const bool unrolled = ml.get_arch_name() == "inkling2";
+                if (unrolled) {
+                    ml.get_key("inkling2.loop.core_start", hparams.loop_start);
+                    ml.get_key("inkling2.loop.core_end", hparams.loop_end);
+                } else {
+                    ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                    ml.get_key(LLM_KV_LOOP_DOT_END, hparams.loop_end);
+                }
+                ml.get_key(unrolled ? LLM_KV_NUM_LOOPS : LLM_KV_LOOP_COUNT, hparams.n_loops);
+                ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop_gate_rank);
+                ml.get_key(LLM_KV_LOOP_VARYING, hparams.loop_varying, !unrolled);
+
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_BETA, hparams.situ_beta);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta);
+
+                if (hparams.loop_varying || hparams.n_loops == 0 || hparams.loop_start >= hparams.loop_end ||
+                        hparams.loop_end > hparams.n_layer) {
+                    throw std::runtime_error("unsupported Inkling loop configuration");
+                }
+                const uint32_t core = hparams.loop_end - hparams.loop_start;
+                const uint64_t repeats = uint64_t(hparams.n_loops - 1) * core;
+                if (unrolled && repeats > hparams.n_layer - hparams.loop_end) {
+                    throw std::runtime_error("Inkling block count does not cover the repeated core");
+                }
+                const uint64_t slots = unrolled ? hparams.n_layer : hparams.n_layer + repeats;
+                if (slots > LLAMA_MAX_LAYERS || !hparams.attn_res_block_size || !hparams.n_log_scale_floor ||
+                        !hparams.n_relative || !hparams.n_relative_extent || hparams.n_shortconv_l_cache < 2 ||
+                        hparams.situ_beta <= 0 || hparams.f_final_logit_softcapping <= 0) {
+                    throw std::runtime_error("invalid Inkling decoder dimensions or scales");
+                }
+                if (unrolled) {
+                    auto fold = [&](auto & values, llm_kv key) {
+                        for (uint32_t visit = hparams.loop_end; visit < slots; ++visit) {
+                            const uint32_t phys = hparams.phys_layer(visit);
+                            if (phys < hparams.loop_end && values[visit] != values[phys]) {
+                                throw std::runtime_error(format("%s: visit %u disagrees with physical block %u",
+                                            ml.llm_kv(key).c_str(), visit, phys));
+                            }
+                            values[phys] = values[visit];
+                        }
+                    };
+                    fold(hparams.n_head_arr, LLM_KV_ATTENTION_HEAD_COUNT);
+                    fold(hparams.n_head_kv_arr, LLM_KV_ATTENTION_HEAD_COUNT_KV);
+                    fold(hparams.n_ff_arr, LLM_KV_FEED_FORWARD_LENGTH);
+                    fold(hparams.n_expert_used_arr, LLM_KV_EXPERT_USED_COUNT);
+                    fold(hparams.swa_layers, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN);
+                    hparams.n_layer -= repeats;
+                }
+                hparams.n_layer_phys = hparams.n_layer;
+                hparams.n_layer_all = slots;
+                hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                hparams.expert_weights_norm = true;
+            } break;
         case LLM_ARCH_LLAMA4:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -302,7 +549,7 @@ void llm_load_hparams(
 
                 if (model.type == MODEL_17B_128E) {
                     hparams.use_kq_norm = false;
-                    }
+                }
             } break;
         case LLM_ARCH_DECI:
             {
@@ -310,7 +557,7 @@ void llm_load_hparams(
                 switch (hparams.n_layer) {
                     case 32: model.type = e_model::MODEL_7B; break;
                     case 80: model.type = e_model::MODEL_70B; break;
-	            case 162: model.type = e_model::MODEL_405B; break;
+                    case 162: model.type = e_model::MODEL_405B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
@@ -320,6 +567,40 @@ void llm_load_hparams(
 
                 switch (hparams.n_layer) {
                     case 40: model.type = e_model::MODEL_2B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_MINICPM5_MOE:
+            {
+                if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
+                    throw std::runtime_error("minicpm5_moe: key and value head sizes must match");
+                }
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
+                // scalar or per-layer array
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer, false);
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
+                        hparams.n_ff_exp = hparams.n_ff_exp_arr[i];
+                    }
+                }
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
+                // default sigmoid (key omitted when it matches)
+                hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                }
+                if (hparams.n_ff_shexp == 0 && hparams.n_expert_shared > 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp;
+                }
+
+                switch (hparams.n_layer) {
+                    case 28: model.type = e_model::MODEL_15B_A2_5B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
@@ -562,6 +843,35 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_FLINT:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,          hparams.n_swa, false);
+
+                // fall back to n_expert_shared routed-width experts when no shared FFN length is stored
+                if (hparams.n_ff_shexp == 0 && hparams.n_expert_shared > 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp * hparams.n_expert_shared;
+                }
+
+                if (hparams.n_swa > 0) {
+                    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = 1; //hparams.rope_freq_scale_train;
+
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer, false);
+                    ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                }
+
+                ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer, false);
+
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_MELLUM:
             {
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
@@ -586,6 +896,155 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_MAPLE:
+            {
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa, false);
+
+                if (hparams.n_swa > 0) {
+                    hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = 1; //hparams.rope_freq_scale_train;
+
+                    if (!ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer, false)) {
+                        for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                            hparams.swa_layers[i] = ((i + 1) % 4 != 0);
+                        }
+                    }
+
+                    ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                }
+
+                hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SOFTMAX;
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,   hparams.expert_gating_func,   false);
+                hparams.expert_weights_norm = true;
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,  hparams.expert_weights_norm,  false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_limits, hparams.n_layer, false);
+
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
+        case LLM_ARCH_LFM2:
+        case LLM_ARCH_LFM2MOE:
+            {
+                const bool is_moe = model.arch == LLM_ARCH_LFM2MOE;
+
+                ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_CAUSAL,            hparams.causal_attn, false);
+                ml.get_key(LLM_KV_POOLING_TYPE,                hparams.pooling_type, false);
+
+                // a missing pooling key (reported as UNSPECIFIED) means a plain causal LLM
+                if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
+                    hparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+                }
+
+                if (!hparams.causal_attn || hparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
+                    throw std::runtime_error(is_moe
+                            ? "LFM2-MoE: only causal LLM models are supported (VL, ColBERT, embedding and audio variants are not supported)"
+                            : "LFM2: only dense causal LLM models are supported (MoE, VL, ColBERT, embedding and audio variants are not supported)");
+                }
+
+                if (hparams.n_shortconv_l_cache <= 1) {
+                    throw std::runtime_error("LFM2 shortconv.l_cache must be greater than 1");
+                }
+
+                // short-conv layers have n_head_kv == 0, GQA layers have n_head_kv > 0
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = hparams.n_head_kv(i) == 0;
+                }
+
+                if (is_moe) {
+                    hparams.n_layer_dense_lead = 0;
+                    ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,  hparams.n_layer_dense_lead, false);
+                    ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                    ml.get_key(LLM_KV_EXPERT_GATING_FUNC,         hparams.expert_gating_func, false);
+                    hparams.expert_weights_norm = true;
+                    ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,  hparams.expert_weights_norm,  false);
+                    ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale, false);
+
+                    if (hparams.n_expert == 0 || hparams.n_expert_used == 0) {
+                        throw std::runtime_error("LFM2-MoE requires a non-zero expert count");
+                    }
+                    if (hparams.n_layer_dense_lead > hparams.n_layer) {
+                        throw std::runtime_error("LFM2-MoE leading_dense_block_count exceeds the block count");
+                    }
+
+                    switch (hparams.n_layer) {
+                        case 24: model.type = e_model::MODEL_8B_A1B;  break;
+                        case 40: model.type = e_model::MODEL_24B_A2B; break;
+                        default: model.type = e_model::MODEL_UNKNOWN;
+                    }
+                } else {
+                    hparams.n_layer_dense_lead = hparams.n_layer;
+
+                    switch (hparams.n_ff()) {
+                        case 2560: model.type = e_model::MODEL_220M; break;
+                        case 4608: model.type = e_model::MODEL_350M; break;
+                        case 6912: model.type = e_model::MODEL_700M; break;
+                        case 8192: model.type = e_model::MODEL_1_2B; break;
+                        case 10752: model.type = e_model::MODEL_2_6B; break;
+                        default: model.type = e_model::MODEL_UNKNOWN;
+                    }
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+                if (hparams.n_swa > 0) {
+                    hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                    hparams.rope_freq_scale_train_swa = 1.0f;
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.swa_layers[i] = hparams.recurrent_layer_arr[i] ? 0 : 1;
+                    }
+                }
+            } break;
+        case LLM_ARCH_LFM3:
+            {
+                ml.get_key(LLM_KV_SHORTCONV_L_CACHE,           hparams.n_shortconv_l_cache);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_CAUSAL,            hparams.causal_attn, false);
+                ml.get_key(LLM_KV_POOLING_TYPE,                hparams.pooling_type, false);
+
+                if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
+                    hparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+                }
+
+                if (!hparams.causal_attn || hparams.pooling_type != LLAMA_POOLING_TYPE_NONE || hparams.n_expert > 0) {
+                    throw std::runtime_error("LFM3: only dense causal LLM models are supported (MoE, embedding and audio variants are not supported)");
+                }
+                if (hparams.n_shortconv_l_cache <= 1) {
+                    throw std::runtime_error("LFM3 shortconv.l_cache must be greater than 1");
+                }
+
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = hparams.n_head_kv(i) == 0;
+                }
+
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+                if (hparams.n_swa > 0) {
+                    hparams.rope_freq_base_train_swa = hparams.rope_freq_base_train;
+                    ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                    hparams.rope_freq_scale_train_swa = 1.0f;
+
+                    std::array<uint32_t, LLAMA_MAX_LAYERS> pattern{};
+                    if (ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern, hparams.n_layer, false)) {
+                        for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                            hparams.swa_layers[i] = hparams.recurrent_layer_arr[i] ? 0 : (pattern[i] != 0);
+                        }
+                    } else {
+                        for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                            hparams.swa_layers[i] = hparams.recurrent_layer_arr[i] ? 0 : 1;
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.swa_layers[i] = 0;
+                    }
+                }
+
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_QWEN3NEXT:
             {
                 ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
@@ -607,6 +1066,244 @@ void llm_load_hparams(
                     case 48: model.type = e_model::MODEL_80B_A3B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
+            } break;
+        case LLM_ARCH_QWEN4EXP:
+            {
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
+
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,    hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank);
+
+                // the MTP handover is the wide pre-mixer residual, so the width must not depend on an appended NextN block
+                if (hparams.dsv4_hc_mult > 1) {
+                    const uint32_t wide = hparams.n_embd * hparams.dsv4_hc_mult;
+                    if (hparams.n_embd_out != hparams.n_embd && hparams.n_embd_out != wide) {
+                        throw std::runtime_error("qwen4exp: embedding_length_out must equal n_embd * hyper-connection count");
+                    }
+                    hparams.n_embd_out = wide;
+                }
+
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers >= hparams.n_layer) {
+                    throw std::runtime_error("qwen4exp: nextn_predict_layers must be smaller than block_count");
+                }
+
+                ml.get_key(LLM_KV_SSM_OUTPUT_GATE_SILU, hparams.ssm_output_gate_silu, false);
+                {
+                    std::array<int32_t, LLAMA_MAX_LAYERS> recr{};
+                    const bool has_recr = ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, recr, hparams.n_layer, false);
+                    uint32_t full_attn_interval = 4;
+                    if (!has_recr) {
+                        ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                    }
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = has_recr ? recr[i] != 0 : ((i + 1) % full_attn_interval != 0);
+                    }
+                    // the MTP tail is a full-attention (QSA) layer regardless of the layer pattern
+                    for (uint32_t i = hparams.n_layer - hparams.nextn_predict_layers; i < hparams.n_layer; ++i) {
+                        hparams.recurrent_layer_arr[i] = false;
+                    }
+                }
+
+                {
+                    // block_count includes the nextn tail, but the converter's ratio array covers
+                    // only the main layers; the tail inherits the last main QSA layer's ratio
+                    const uint32_t n_main = hparams.n_layer - hparams.nextn_predict_layers;
+                    uint32_t n_ratios = 0;
+                    if (ml.get_arr_n(LLM_KV_ATTENTION_COMPRESS_RATIOS, n_ratios, false) && n_ratios >= n_main) {
+                        std::vector<uint32_t> ratios;
+                        ml.get_arr(ml.llm_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS), ratios);
+                        const uint32_t n_copy = std::min<uint32_t>(n_ratios, hparams.n_layer);
+                        std::copy_n(ratios.begin(), n_copy, hparams.dsv4_compress_ratios.begin());
+                        for (uint32_t i = n_copy; i < hparams.n_layer; ++i) {
+                            hparams.dsv4_compress_ratios[i] = ratios[n_main - 1];
+                        }
+                    }
+                }
+
+                // ple.layers is absent when the model carries no n-gram table, which leaves
+                // the module inert
+                {
+                    uint32_t n_ple_layers = 0;
+                    if (ml.get_arr_n(LLM_KV_PLE_LAYERS, n_ple_layers, false) && n_ple_layers > 0) {
+                        std::vector<uint32_t> ple_layers;
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_LAYERS), ple_layers);
+                        for (uint32_t il : ple_layers) {
+                            if (il >= hparams.n_layer) {
+                                throw std::runtime_error(format("qwen4exp: PLE layer index %u is outside block count %u", il, hparams.n_layer));
+                            }
+                            hparams.ple_layer_arr[il] = true;
+                        }
+                        ml.get_key(LLM_KV_PLE_NGRAM_SIZE,      hparams.ple_ngram_size);
+                        ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM, hparams.ple_heads_per_ngram);
+                        ml.get_key(LLM_KV_PLE_CONV_KERNEL,     hparams.ple_conv_kernel);
+                        ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.ple_head_dim);
+                        ml.get_key(LLM_KV_PLE_EOS_TOKEN_ID,    hparams.ple_eos_token_id, false);
+                        ml.get_key(LLM_KV_PLE_IMAGE_TOKEN_ID,  hparams.ple_image_token_id, false);
+
+                        hparams.ple_n_heads = (hparams.ple_ngram_size - 1) * hparams.ple_heads_per_ngram;
+                        if (hparams.ple_n_heads > LLAMA_MAX_PLE_HEADS || hparams.ple_ngram_size > LLAMA_MAX_PLE_NGRAM) {
+                            throw std::runtime_error("qwen4exp: PLE geometry exceeds the supported bounds");
+                        }
+
+                        std::vector<uint64_t> mults, offs, vocabs;
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_LAYER_MULTIPLIERS), mults);
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_HEAD_OFFSETS),      offs);
+                        ml.get_arr(ml.llm_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES),  vocabs);
+                        // the derived geometry indexes these arrays, and a short one would leave
+                        // zeros that reach a modulo in the host fill
+                        if (mults.size()  < hparams.ple_ngram_size ||
+                            offs.size()   < hparams.ple_n_heads ||
+                            vocabs.size() < hparams.ple_n_heads) {
+                            throw std::runtime_error("qwen4exp: the PLE arrays are shorter than the declared geometry");
+                        }
+                        for (size_t i = 0; i < mults.size()  && i < LLAMA_MAX_PLE_NGRAM; ++i) hparams.ple_layer_multipliers[i] = mults[i];
+                        for (size_t i = 0; i < offs.size()   && i < LLAMA_MAX_PLE_HEADS; ++i) hparams.ple_head_offsets[i]      = offs[i];
+                        for (size_t i = 0; i < vocabs.size() && i < LLAMA_MAX_PLE_HEADS; ++i) hparams.ple_head_vocab_sizes[i]  = vocabs[i];
+                        for (uint32_t h = 0; h < hparams.ple_n_heads; ++h) {
+                            if (hparams.ple_head_vocab_sizes[h] == 0) {
+                                throw std::runtime_error("qwen4exp: a PLE head declares a zero vocabulary size");
+                            }
+                        }
+                    }
+                }
+
+                switch (hparams.n_layer - hparams.nextn_predict_layers) {
+                    case 40: model.type = hparams.n_expert > 0 ? e_model::MODEL_35B_A3B : e_model::MODEL_UNKNOWN; break;
+                    case 48: model.type = e_model::MODEL_125B_A6B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_XING4_0:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,  hparams.n_embd_head_v_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,       hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,      hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, hparams.f_norm_rms_eps_latent, false);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,  hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SOFTMAX;
+                }
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,      hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,    hparams.dsv4_hc_eps, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE,  hparams.hc_magnitude, false);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,        hparams.nextn_predict_layers, false);
+                if (hparams.f_norm_rms_eps_latent == 0.0f) {
+                    hparams.f_norm_rms_eps_latent = hparams.f_norm_rms_eps;
+                }
+                if (hparams.dsv4_hc_sinkhorn_iters == 0) hparams.dsv4_hc_sinkhorn_iters = 20;
+                if (hparams.dsv4_hc_eps == 0.0f) hparams.dsv4_hc_eps = 1e-6f;
+                if (hparams.hc_magnitude == 0.0f) hparams.hc_magnitude = 2.0f;
+                if (hparams.n_ff_shexp == 0) hparams.n_ff_shexp = hparams.n_ff_exp;
+            } break;
+        case LLM_ARCH_RAON1:
+        case LLM_ARCH_RAON1_NANO:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,  hparams.n_embd_head_v_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,       hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,      hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_LATENT_NORM_RMS_EPS, hparams.f_norm_rms_eps_latent);
+
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,             hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,              hparams.ssm_d_inner, false);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,              hparams.ssm_d_state, false);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK,          hparams.ssm_dt_rank_f, false);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,             hparams.ssm_n_group, false);
+                ml.get_key(LLM_KV_KDA_HEAD_DIM,                hparams.ssm_d_state, false);
+                ml.get_key(LLM_KV_KDA_GATE_LOWER_BOUND,        hparams.kda_gate_lower_bound, false);
+
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead, false);
+
+                ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,        hparams.situ_beta, false);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, hparams.situ_linear_beta, false);
+
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,      hparams.dsv4_hc_mult, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON,    hparams.dsv4_hc_eps, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE,  hparams.hc_magnitude, false);
+
+                // Optional reasoning-effort steering levels (absent from the preview).
+                ml.get_arr(LLM_KV_REASONING_EFFORT_LAYERS, model.reasoning_effort_layers, false);
+                ml.get_arr(LLM_KV_REASONING_EFFORT_NAMES,  model.reasoning_effort_names,  false);
+                ml.get_arr(LLM_KV_REASONING_EFFORT_ALPHA,  model.reasoning_effort_alphas, false);
+                ml.get_key(LLM_KV_REASONING_EFFORT_DEFAULT, model.reasoning_effort_default, false);
+                if (model.reasoning_effort_names.size() != model.reasoning_effort_alphas.size()) {
+                    LLAMA_LOG_WARN("%s: ignoring incomplete reasoning-effort metadata\n", __func__);
+                    model.reasoning_effort_names.clear();
+                    model.reasoning_effort_alphas.clear();
+                }
+                if (!model.reasoning_effort_names.empty()) {
+                    if (model.reasoning_effort_default.empty()) {
+                        model.reasoning_effort_default = "high";
+                    }
+                    for (size_t i = 0; i < model.reasoning_effort_names.size(); ++i) {
+                        if (model.reasoning_effort_names[i] == model.reasoning_effort_default) {
+                            model.reasoning_effort_default_alpha = model.reasoning_effort_alphas[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (hparams.ssm_d_state == 0) {
+                    hparams.ssm_d_state = 128;
+                }
+                if (hparams.ssm_d_inner == 0) {
+                    hparams.ssm_d_inner = hparams.n_head() * hparams.ssm_d_state;
+                }
+                if (hparams.ssm_n_group == 0) {
+                    hparams.ssm_n_group = hparams.n_head();
+                }
+                hparams.ssm_dt_rank = hparams.n_head();
+                if (hparams.ssm_dt_rank_f == 0) {
+                    hparams.ssm_dt_rank_f = hparams.ssm_d_state;
+                }
+                if (hparams.n_ff_shexp == 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp;
+                }
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = hparams.n_head_kv(i) == 0;
+                }
+
+                if (model.arch == LLM_ARCH_RAON1_NANO) {
+                    // dense trunk + PLE + 1 MTP block
+                    ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.n_embd_per_layer);
+                    ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,       hparams.nextn_predict_layers, false);
+                    hparams.n_layer_kv_from_start = model.mtp
+                        ? hparams.n_layer
+                        : hparams.n_layer - hparams.nextn_predict_layers;
+                    hparams.n_layer_dense_lead = hparams.n_layer;
+                }
+
+                model.type = e_model::MODEL_UNKNOWN;
             } break;
         case LLM_ARCH_QWEN35MOE:
             {
@@ -700,6 +1397,108 @@ void llm_load_hparams(
                         model.type = e_model::MODEL_27B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
+
+                uint32_t loops = 1;
+                ml.get_key(LLM_KV_NUM_LOOPS, loops, false);
+                if (loops > 1) {
+                    throw std::runtime_error("qwen35: looped GGUFs must use the sensenova_loop architecture");
+                }
+            } break;
+        case LLM_ARCH_SENSENOVA_LOOP:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, true);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+                std::array<int32_t, LLAMA_MAX_LAYERS> kinds{};
+                if (ml.get_key_or_arr(LLM_KV_MHC_LAYER_KINDS, kinds, hparams.n_layer, false)) {
+                    throw std::runtime_error("SenseNova-Loop: preview-layout GGUF (mhc.layer_kinds); reconvert it with the updated converter");
+                }
+                ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                ml.get_key(LLM_KV_LOOP_DOT_END,   hparams.loop_end);
+                ml.get_key(LLM_KV_LOOP_COUNT,     hparams.n_loops);
+                if (!ml.get_key(LLM_KV_MHC_START, hparams.mhc_start, false)) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_START, hparams.mhc_start);
+                }
+                if (!ml.get_key(LLM_KV_MHC_END, hparams.mhc_end, false)) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_END, hparams.mhc_end);
+                }
+                if (!ml.get_key(LLM_KV_MHC_STREAMS, hparams.mhc_num_stream, false)) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.mhc_num_stream, false);
+                }
+                if (!ml.get_key(LLM_KV_MHC_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters, false)) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters, false);
+                }
+                if (!ml.get_key(LLM_KV_MHC_FIXED_IDENTITY, hparams.mhc_fixed_identity, false)) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_FIXED_IDENTITY, hparams.mhc_fixed_identity, false);
+                }
+                if (!ml.get_key(LLM_KV_MHC_PRE_SCALE, hparams.mhc_pre_scale, false)) {
+                    ml.get_key(LLM_KV_HYPER_CONNECTION_PRE_SCALE, hparams.mhc_pre_scale, false);
+                }
+
+                const uint32_t n_block = hparams.n_layer;
+                const uint32_t nextn   = hparams.nextn_predict_layers;
+                if (nextn > 1) {
+                    throw std::runtime_error("SenseNova-Loop: at most one MTP layer is supported");
+                }
+                if (hparams.loop_start >= hparams.loop_end || hparams.loop_end > n_block ||
+                        hparams.n_loops < 1 || nextn >= n_block) {
+                    throw std::runtime_error("SenseNova-Loop: invalid loop range or count");
+                }
+                const uint32_t extra = (hparams.n_loops - 1) * (hparams.loop_end - hparams.loop_start);
+                if (extra + nextn >= n_block) {
+                    throw std::runtime_error("SenseNova-Loop: execution plan exceeds the block count");
+                }
+                const uint32_t n_phys = n_block - extra - nextn;
+                if (hparams.mhc_start >= hparams.mhc_end || hparams.mhc_end > n_phys ||
+                        hparams.mhc_fixed_identity || hparams.mhc_num_stream < 1 || hparams.mhc_num_stream > 8 ||
+                        hparams.dsv4_hc_sinkhorn_iters < 1 ||
+                        !std::isfinite(hparams.mhc_pre_scale) || hparams.mhc_pre_scale <= 0.0f) {
+                    throw std::runtime_error("SenseNova-Loop: unsupported mHC configuration");
+                }
+                if (!(hparams.mhc_end <= hparams.loop_start ||
+                      (hparams.mhc_start >= hparams.loop_start && hparams.mhc_end <= hparams.loop_end) ||
+                      hparams.mhc_start >= hparams.loop_end)) {
+                    throw std::runtime_error("SenseNova-Loop: mHC range crosses a loop boundary");
+                }
+
+                hparams.n_layer_phys = n_phys;
+                hparams.n_layer_all  = n_block - nextn;
+                hparams.n_layer      = n_phys;
+                hparams.n_layer_kv_from_start = n_block - nextn;
+                hparams.nextn_predict_layers = model.mtp ? nextn : 0;
+                hparams.skip_loop_final_norm = true;
+                hparams.loop_tail_sparse = true;
+
+                std::array<int32_t, LLAMA_MAX_LAYERS> recr{};
+                const bool has_recr = ml.get_key_or_arr(LLM_KV_ATTENTION_RECURRENT_LAYERS, recr, n_block, false);
+                uint32_t full_attn_interval = 4;
+                if (!has_recr) {
+                    ml.get_key(LLM_KV_FULL_ATTENTION_INTERVAL, full_attn_interval, false);
+                }
+                for (uint32_t i = 0; i < n_phys; ++i) {
+                    const uint32_t s = hparams.stored_layer(i);
+                    hparams.recurrent_layer_arr[i] = has_recr ? recr[s] != 0
+                                                              : ((s + 1) % full_attn_interval != 0);
+                }
+                if (has_recr) {
+                    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+                        const uint32_t ip = hparams.phys_layer(il);
+                        if ((recr[il] != 0) != (recr[ip] != 0)) {
+                            throw std::runtime_error("SenseNova-Loop: visits have different attention types");
+                        }
+                    }
+                    if (nextn > 0 && recr[hparams.n_layer_all] != 0) {
+                        throw std::runtime_error("SenseNova-Loop: the MTP layer must be full attention");
+                    }
+                }
+                model.type = n_phys == 32 ? e_model::MODEL_9B : e_model::MODEL_UNKNOWN;
             } break;
         case LLM_ARCH_QWEN3VLMOE:
             {
@@ -825,6 +1624,19 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                }
             } break;
+        case LLM_ARCH_SPARK2_5:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA,          hparams.rope_freq_base_train_swa, false);
+
+                switch (hparams.n_layer) {
+                    case 28: model.type = hparams.n_embd == 2048 ? e_model::MODEL_1_7B : e_model::MODEL_UNKNOWN; break;
+                    case 36: model.type = hparams.n_embd == 2560 ? e_model::MODEL_4B   : e_model::MODEL_UNKNOWN; break;
+                    default: model.type = e_model::MODEL_UNKNOWN; break;
+                }
+            } break;
         case LLM_ARCH_GEMMA3:
             {
                 hparams.n_swa_pattern = 6;
@@ -946,6 +1758,10 @@ void llm_load_hparams(
 
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = true;
+                }
+
                 switch (hparams.n_layer) {
                     case 24:
                         switch (hparams.n_embd) {
@@ -964,6 +1780,72 @@ void llm_load_hparams(
                             case 2560: model.type = e_model::MODEL_3B; break;
                             default: model.type = e_model::MODEL_UNKNOWN;
                         } break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_NEMOTRON_H:
+        case LLM_ARCH_NEMOTRON_H_MOE:
+            {
+                // an appended NextN/MTP block is dense and would be built as an ordinary layer,
+                // i.e. wrong logits with no error; refuse instead
+                uint32_t n_nextn = 0;
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
+                if (n_nextn > 0) {
+                    throw std::runtime_error("nemotron_h: NextN/MTP blocks are not supported "
+                            "(nextn_predict_layers = " + std::to_string(n_nextn) + ")");
+                }
+
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT,    hparams.ssm_n_group);
+
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                // the graph and the loader divide by these, so reject broken metadata with a
+                // message instead of a SIGFPE or an assert deep inside a builder
+                if (hparams.ssm_d_conv < 1 || hparams.ssm_n_group < 1 || hparams.ssm_dt_rank < 1 ||
+                        hparams.ssm_d_inner < 1 || hparams.ssm_d_state < 1 ||
+                        hparams.ssm_d_inner % hparams.ssm_n_group != 0 ||
+                        hparams.ssm_d_inner % hparams.ssm_dt_rank != 0) {
+                    throw std::runtime_error("nemotron_h: invalid SSM metadata (need "
+                            "ssm.conv_kernel >= 1, ssm.group_count >= 1, ssm.time_step_rank >= 1, "
+                            "ssm.inner_size and ssm.state_size >= 1, inner_size divisible by both)");
+                }
+
+                // expert_feed_forward_length may be scalar or per-layer array
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer, false);
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    if (hparams.n_ff_exp_arr[i] > hparams.n_ff_exp) {
+                        hparams.n_ff_exp = hparams.n_ff_exp_arr[i];
+                    }
+                }
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp,           false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm,  false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE,                   hparams.moe_latent_size,      false);
+
+                // A layer is recurrent (SSM) iff it has no KV heads and no FFN.
+                // Attention layers: n_head_kv != 0, n_ff == 0. FFN layers: n_ff != 0.
+                uint32_t n_recurrent = 0;
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = (hparams.n_head_kv(i) == 0 && hparams.n_ff(i) == 0);
+                    n_recurrent += hparams.recurrent_layer_arr[i] ? 1 : 0;
+                }
+                if (n_recurrent == 0) {
+                    // a scalar attention.head_count_kv is replicated to every layer by the loader,
+                    // which would make every layer look like attention and fail much later with a
+                    // generic "missing tensor" error
+                    throw std::runtime_error("nemotron_h: no recurrent layers found - the GGUF must "
+                            "provide per-layer attention.head_count_kv / feed_forward_length");
+                }
+
+                switch (hparams.n_layer) {
+                    case 42: model.type = e_model::MODEL_4B;      break; // Nemotron 3 Nano 4B (dense)
+                    case 52: model.type = e_model::MODEL_30B_A3B; break; // Nemotron 3 Nano 30B-A3B
+                    case 56: model.type = e_model::MODEL_9B;      break; // Nemotron-H-9B
+                    case 88: model.type = e_model::MODEL_70B;     break; // Nemotron 3 Super / 3.5 class
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
@@ -1079,6 +1961,43 @@ void llm_load_hparams(
                     model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_NEMOCHONK:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                hparams.n_rot = hparams.n_rot_swa = 0;
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL, hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_SSM_STATE_SIZE, hparams.ssm_d_state);
+                ml.get_key(LLM_KV_SSM_INNER_SIZE, hparams.ssm_d_inner);
+                ml.get_key(LLM_KV_SSM_GROUP_COUNT, hparams.ssm_n_group);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
+                hparams.nemochonk_gdp_householder_count = 3;
+                hparams.nemochonk_squared_relu_tanh_clamp_scale = 16.0f;
+                ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC, hparams.expert_gating_func);
+                ml.get_key(LLM_KV_MOE_LATENT_SIZE, hparams.moe_latent_size);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT, hparams.n_expert_shared);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K, hparams.indexer_top_k);
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.recurrent_layer_arr[il] = hparams.n_head_kv(il) == 0;
+                    hparams.indexer_is_full[il] = !hparams.recurrent_layer_arr[il];
+                    if (hparams.recurrent_layer_arr[il]) {
+                        hparams.n_head_arr[il] = 0;
+                    }
+                    hparams.n_ff_exp = std::max(hparams.n_ff_exp, hparams.n_ff_exp_arr[il]);
+                    if (!hparams.n_ff_exp_arr[il]) {
+                        hparams.n_expert_used_arr[il] = 0;
+                    }
+                }
+                hparams.n_layer_kv_from_start = model.mtp ? hparams.n_layer : hparams.n_layer - hparams.nextn_predict_layers;
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_MISTRAL4:
         case LLM_ARCH_DEEPSEEK2:
             {
@@ -1092,7 +2011,7 @@ void llm_load_hparams(
                         LLAMA_LOG_ERROR("Detected incompatible DeepSeek model without a known way to fix it.\n");
                         LLAMA_LOG_ERROR("Consider making your own ik_llama.cpp compatible model or\n");
                         LLAMA_LOG_ERROR("ask the model provider to make one for you,\n\n");
-                        LLAMA_LOG_ERROR("Sorry, uknown model => cannot fix it => bailing out\n");
+                        LLAMA_LOG_ERROR("Sorry, unknown model => cannot fix it => bailing out\n");
                         LLAMA_LOG_ERROR("==========================================================================\n");
                         GGML_ABORT("Fatal error");
                     }
@@ -1231,7 +2150,14 @@ void llm_load_hparams(
         case LLM_ARCH_GLM4:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers >= hparams.n_layer) {
+                    throw std::runtime_error("GLM4: nextn_predict_layers must be < block_count");
+                }
+                hparams.n_layer_kv_from_start = model.mtp ? hparams.n_layer : hparams.n_layer - hparams.nextn_predict_layers;
                 switch (hparams.n_layer) {
+                    case 17: model.type = e_model::MODEL_1B; break; // GLM-OCR
                     case 40: model.type = e_model::MODEL_9B; break;
                     case 61: model.type = e_model::MODEL_32B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
@@ -1438,6 +2364,8 @@ void llm_load_hparams(
                     throw std::runtime_error("bailingmoe3: kda.safe_gate = false is not supported");
                 }
                 ml.get_key(LLM_KV_KDA_GATE_LOWER_BOUND,               hparams.kda_gate_lower_bound);
+                // VL files carry mrope sections ([t, h, w] + padding); text-only files omit the key
+                ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,     hparams.rope_sections, 4, false);
                 // Ling-3.0-tiny sets both limit lists null. 0 is the unclamped value where it is read.
                 hparams.swiglu_limits.fill(0.0f);
                 hparams.swiglu_limits_shared.fill(0.0f);
@@ -1473,9 +2401,30 @@ void llm_load_hparams(
                     hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
                 }
 
+                // bailingmoe3_loop: same tensors/layout, metadata prefix differs.
+                if (ml.get_arch_name() == "bailingmoe3_loop") {
+                    ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                    ml.get_key(LLM_KV_LOOP_DOT_END,   hparams.loop_end);
+                    ml.get_key(LLM_KV_LOOP_COUNT,     hparams.n_loops);
+                    ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop_gate_rank);
+
+                    const uint64_t core = hparams.loop_end > hparams.loop_start
+                        ? hparams.loop_end - hparams.loop_start : 0;
+                    const uint64_t slots = hparams.n_layer + (hparams.n_loops > 1 ? hparams.n_loops - 1 : 0) * core;
+                    if (hparams.n_loops < 2 || core == 0 || hparams.loop_end > hparams.n_layer ||
+                            hparams.loop_gate_rank == 0 || slots > LLAMA_MAX_LAYERS) {
+                        throw std::runtime_error(format(
+                                "bailingmoe3_loop: invalid loop core [%u, %u) with %u passes and gate rank %u for %u layers",
+                                hparams.loop_start, hparams.loop_end, hparams.n_loops,
+                                hparams.loop_gate_rank, hparams.n_layer));
+                    }
+                    hparams.n_layer_phys = hparams.n_layer;
+                    hparams.n_layer_all  = (uint32_t) slots;
+                }
+
                 model.type = e_model::MODEL_UNKNOWN;
             } break;
-	    case LLM_ARCH_DOTS1:
+        case LLM_ARCH_DOTS1:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
                 ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
@@ -1518,6 +2467,27 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_HY_V3:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func, false);
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                }
+                if (hparams.n_ff_shexp == 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp;
+                }
+
+                switch (hparams.n_layer) {
+                    case 48: model.type = e_model::MODEL_30B_A3B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
         case LLM_ARCH_OPENAI_MOE:
             {
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -1551,6 +2521,12 @@ void llm_load_hparams(
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
                 ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
                 ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head,    false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size, false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k,     false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE, hparams.indexer_block_size, false);
+                // the GGUF counts blocks; --dsa-top-k and the other indexers count cells
+                hparams.indexer_top_k *= hparams.indexer_block_size;
 
                 model.type = e_model::MODEL_UNKNOWN;
             } break;
@@ -1610,6 +2586,9 @@ void llm_load_hparams(
                 //TODO
                 //hparams.swa_type = LLAMA_SWA_TYPE_STANDARD; // which is the same as OpenAI
                 ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,              hparams.nextn_predict_layers, false);
+                // TODO: when MTP is implemented, this should probably be updated if needed
+                hparams.n_layer_kv_from_start = hparams.n_layer - hparams.nextn_predict_layers;
 
                 switch (hparams.n_layer) {
                     case 48: model.type = e_model::MODEL_310B_A15B; break;
@@ -1623,6 +2602,44 @@ void llm_load_hparams(
                 switch (hparams.n_layer) {
                     case 64: model.type = e_model::MODEL_36B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_STEP5:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                if (hparams.nextn_predict_layers >= hparams.n_layer) {
+                    throw std::runtime_error("step5: expected at least one text decoder layer");
+                }
+                hparams.n_layer_kv_from_start = hparams.n_layer - hparams.nextn_predict_layers;
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp);
+                hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE, hparams.expert_weights_scale);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM, hparams.expert_weights_norm);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+                if (!ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_COUNT_PER_LAYER,
+                        hparams.rope_dim_per_layer, hparams.n_layer, false)) {
+                    uint32_t n_rot_swa = hparams.n_embd_head_k(0);
+                    ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_rot_swa, false);
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        hparams.rope_dim_per_layer[i] = hparams.swa_layers[i] ? n_rot_swa : hparams.n_rot;
+                    }
+                }
+                if (!ml.get_key_or_arr(LLM_KV_SWIGLU_LIMITS, hparams.swiglu_limits, hparams.n_layer, false)) {
+                    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP, hparams.swiglu_limits, hparams.n_layer);
+                }
+                if (!ml.get_key_or_arr(LLM_KV_SWIGLU_LIMITS_SHARED, hparams.swiglu_limits_shared, hparams.n_layer, false)) {
+                    ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP, hparams.swiglu_limits_shared, hparams.n_layer);
+                }
+                ml.get_key(format("%s.rope.scaling.apply_mask", ml.get_arch_name().c_str()),
+                        hparams.rope_scaling_apply_mask, false);
+                hparams.has_rope_freq_base_per_layer = ml.get_key_or_arr(LLM_KV_ROPE_FREQ_BASE_PER_LAYER,
+                        hparams.rope_freq_base_per_layer, hparams.n_layer, false);
+                const bool have_swa_base = ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
+                if (!hparams.has_rope_freq_base_per_layer && !have_swa_base) {
+                    throw std::runtime_error("step5: missing per-layer or sliding-window RoPE frequency base");
                 }
             } break;
         case LLM_ARCH_STEP35:
@@ -1737,13 +2754,111 @@ void llm_load_hparams(
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
+        case LLM_ARCH_DFLASH2:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_LOGIT_SCALE,                 hparams.f_logit_scale, false);
+                hparams.f_final_logit_softcapping = 0.0f;
+                ml.get_key(LLM_KV_FINAL_LOGIT_SOFTCAPPING,     hparams.f_final_logit_softcapping, false);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
+                ml.get_key("dflash.block_size",       hparams.dflash_block_size);
+                ml.get_key("dflash.conv_kernel_size", hparams.dflash_conv_kernel_size);
+                ml.get_key("dflash.conv_group_size",  hparams.dflash_conv_group_size);
+                ml.get_key("dflash.selector_rank",    hparams.dflash_selector_rank);
+                ml.get_key("dflash.selector_top_k",   hparams.dflash_selector_top_k);
+                std::string mode;
+                if (ml.get_key("dflash.selector_softcap_mode", mode, false)) {
+                    if (mode != "after_correction" && mode != "before_correction") {
+                        throw std::runtime_error("invalid DFlash2 selector_softcap_mode: " + mode);
+                    }
+                    hparams.dflash_softcap_after_correction = mode == "after_correction";
+                }
+                std::string tap;
+                if (ml.get_key("dflash.target_tap", tap, false)) {
+                    if (tap != "attn_input" && tap != "output") {
+                        throw std::runtime_error("invalid DFlash2 target_tap: " + tap);
+                    }
+                    hparams.dflash_target_attn_input = tap == "attn_input";
+                }
+                ml.get_key(LLM_KV_TOKENIZER_MASK_ID,       hparams.dflash_mask_token_id);
+                ml.get_key(LLM_KV_ATTENTION_CAUSAL,        hparams.causal_attn, false);
+                load_dflash_target_layer_ids(
+                        ml,
+                        LLM_KV(model.arch)(LLM_KV_DFLASH_TARGET_LAYERS),
+                        hparams,
+                        true);
+                llama_hparams_normalize_dflash_target_layer_ids(hparams, "dflash2");
+                uint32_t target_hidden_size = 0;
+                ml.get_key("dflash.target_hidden_size", target_hidden_size, false);
+                hparams.dflash_n_target_features = target_hidden_size > 0
+                        ? target_hidden_size * hparams.dflash_n_target_layers
+                        : hparams.n_embd * hparams.dflash_n_target_layers;
+                if (hparams.dflash_selector_top_k == 0 ||
+                        hparams.n_embd < hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1)) {
+                    throw std::runtime_error("dflash2: hidden size is too small for selector top-k lattice");
+                }
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer, false);
+                hparams.n_layer_kv_from_start = hparams.n_layer;
+                hparams.dflash_dsv4 = false;
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
         case LLM_ARCH_DFLASH:
         case LLM_ARCH_DEEPSEEK4:
+        case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_GLM_DSA:
             {
-                const bool is_dsv4 = model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_DEEPSEEK4;
+                if (model.arch == LLM_ARCH_DFLASH) {
+                    const bool has_dense_signature =
+                            ml.get_tensor_meta("blk.0.attn_q.weight") != nullptr;
+                    const bool has_dsv4_signature =
+                            ml.get_tensor_meta("blk.0.attn_q_a.weight") != nullptr ||
+                            ml.get_tensor_meta("blk.0.hc_attn_base.weight") != nullptr;
+                    if (has_dense_signature && has_dsv4_signature) {
+                        throw std::runtime_error("dflash: ambiguous dense and DSV4 tensor signatures");
+                    }
+                    if (!has_dense_signature && !has_dsv4_signature) {
+                        throw std::runtime_error("dflash: unrecognized or incomplete tensor signature");
+                    }
+                    hparams.dflash_dsv4 = has_dsv4_signature;
+                }
+                const bool dflash_dense = model.arch == LLM_ARCH_DFLASH && !hparams.dflash_dsv4;
+                if (dflash_dense) {
+                    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                    ml.get_key("dflash.block_size", hparams.dflash_block_size);
+                    ml.get_key("dflash.conv_kernel_size", hparams.dflash_conv_kernel_size, false);
+                    ml.get_key("dflash.conv_group_size",  hparams.dflash_conv_group_size, false);
+                    ml.get_key("dflash.selector_rank",    hparams.dflash_selector_rank, false);
+                    ml.get_key("dflash.selector_top_k",   hparams.dflash_selector_top_k, false);
+                    uint32_t target_hidden_size = 0;
+                    ml.get_key("dflash.target_hidden_size", target_hidden_size, false);
+                    ml.get_key(LLM_KV_TOKENIZER_MASK_ID, hparams.dflash_mask_token_id);
+                    ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
+                    ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer, false);
+                    load_dflash_target_layer_ids(ml, "dflash.target_layers", hparams, true);
+
+                    const ggml_tensor * fc = ml.get_tensor_meta("fc.weight");
+                    if (fc == nullptr || fc->ne[0] <= 0 || fc->ne[1] != hparams.n_embd) {
+                        throw std::runtime_error("dflash: fc.weight must have shape [n_target_features, embedding_length]");
+                    }
+                    hparams.dflash_n_target_features = (uint32_t) fc->ne[0];
+                    if (target_hidden_size > 0 &&
+                            hparams.dflash_n_target_features != target_hidden_size * hparams.dflash_n_target_layers) {
+                        throw std::runtime_error("dflash: target_hidden_size does not match fc.weight");
+                    }
+                    hparams.dflash_backbone_rotary_base = hparams.rope_freq_base_train;
+                    hparams.dflash_laguna = false;
+
+                    llama_hparams_normalize_dflash_target_layer_ids(hparams, "dflash");
+                    validate_dflash_hparams(hparams, model.arch);
+
+                    hparams.n_layer_kv_from_start = hparams.n_layer;
+                    model.type = e_model::MODEL_UNKNOWN;
+                    break;
+                }
+                const bool is_dsv4 = llm_arch_is_dsv4(model.arch) || hparams.dflash_dsv4;
                 ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
-                if (model.arch == LLM_ARCH_DEEPSEEK4 && hparams.n_layer == 43 && hparams.nextn_predict_layers > 0) {
+                if (llm_arch_is_dsv4(model.arch) && hparams.n_layer == 43 && hparams.nextn_predict_layers > 0) {
                     LLAMA_LOG_WARN("===============================================================================================\n");
                     LLAMA_LOG_WARN("Unexpected number of layers (%d) and nextn_predict_layers (%d) for DeepSeek4-Flash\n",
                             hparams.n_layer, hparams.nextn_predict_layers);
@@ -1836,6 +2951,8 @@ void llm_load_hparams(
                     if (!ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer, false) && hparams.n_swa > 0) {
                         std::fill(hparams.swa_layers.begin(), hparams.swa_layers.end(), true);
                     }
+                    // DSV4 vision: in a non-causal (image) span the window only clips older tokens
+                    hparams.swa_full_non_causal = true;
 
                     const auto * hc_head_base = ml.get_tensor_meta("hc_head_base");
                     const uint32_t probe_layer = dsv4_probe_layer;
@@ -1874,6 +2991,74 @@ void llm_load_hparams(
                     }
                     ml.get_key(LLM_KV_HASH_LAYER_COUNT, hparams.dsv4_hash_layer_count, false);
 
+                    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+                        // Two layouts carry the same Engram values:
+                        //  - engram.*: per-layer engram_embd/engram_q/engram_k, pad_id already a compressed id
+                        //  - ple.* (unsloth's GGUFs): one shared per_layer_token_embd whose bucket offsets run on
+                        //    across the engram layers, a fused engram_gate (= q*k) per layer, key length in
+                        //    embedding_length_per_layer_input and engram.pad_token_id as a *token* id, which
+                        //    upstream llama.cpp maps through engram.token_map before hashing
+                        model.engram_ple_layout = !ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer, false) &&
+                                                   ml.get_arr_n(LLM_KV_PLE_LAYERS,       hparams.engram_n_layer, false);
+                        const bool ple = model.engram_ple_layout;
+                        const llm_kv kv_layers = ple ? LLM_KV_PLE_LAYERS : LLM_KV_ENGRAM_LAYER_IDS;
+                        if (!ple) {
+                            ml.get_arr_n(LLM_KV_ENGRAM_LAYER_IDS, hparams.engram_n_layer); // required: reports the missing key
+                        }
+                        if (hparams.engram_n_layer == 0 || hparams.engram_n_layer > LLAMA_MAX_LAYERS) {
+                            throw std::runtime_error(format("DeepSeek-V4.1 engram layer count %u is out of range", hparams.engram_n_layer));
+                        }
+                        {
+                            std::vector<uint32_t> ids;
+                            ml.get_arr(ml.llm_kv(kv_layers), ids);
+                            std::copy_n(ids.begin(), std::min<size_t>(ids.size(), LLAMA_MAX_LAYERS), hparams.engram_layer_ids.begin());
+                        }
+                        uint32_t pad_token_id = 0;
+                        if (ple) {
+                            ml.get_key(LLM_KV_PLE_HEADS_PER_NGRAM,        hparams.engram_n_head);
+                            ml.get_key(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, hparams.engram_key_length);
+                            ml.get_key(LLM_KV_PLE_NGRAM_SIZE,             hparams.engram_max_ngram_size);
+                            ml.get_key(LLM_KV_ENGRAM_PAD_TOKEN_ID,        pad_token_id);
+                            LLAMA_LOG_INFO("%s: DeepSeek-V4.1 engram: ple.* layout (shared table, fused gate)\n", __func__);
+                        } else {
+                            ml.get_key(LLM_KV_ENGRAM_HEAD_COUNT,     hparams.engram_n_head);
+                            ml.get_key(LLM_KV_ENGRAM_KEY_LENGTH,     hparams.engram_key_length);
+                            ml.get_key(LLM_KV_ENGRAM_MAX_NGRAM_SIZE, hparams.engram_max_ngram_size);
+                            ml.get_key(LLM_KV_ENGRAM_PAD_ID,         model.engram_pad_id);
+                        }
+                        if (hparams.engram_n_head == 0 || hparams.engram_max_ngram_size < 2) {
+                            throw std::runtime_error("DeepSeek-V4.1 engram needs at least one head and a 2-gram");
+                        }
+                        for (uint32_t e = 0; e < hparams.engram_n_layer; ++e) {
+                            if (hparams.engram_layer_ids[e] >= hparams.n_layer) {
+                                throw std::runtime_error(format("engram layer %u is out of range", hparams.engram_layer_ids[e]));
+                            }
+                        }
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_LAYER_MULTIPLIERS : LLM_KV_ENGRAM_MULTIPLIERS), model.engram_multipliers);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_HEAD_VOCAB_SIZES  : LLM_KV_ENGRAM_PRIMES),      model.engram_primes);
+                        ml.get_arr(ml.llm_kv(ple ? LLM_KV_PLE_HEAD_OFFSETS      : LLM_KV_ENGRAM_OFFSETS),     model.engram_offsets);
+                        ml.get_arr(ml.llm_kv(LLM_KV_ENGRAM_TOKEN_MAP), model.engram_token_map);
+                        if (ple) {
+                            // the hash pads with a compressed id: map the pad token through the token map,
+                            // as upstream llama.cpp does (pad = engram_token_map[engram_pad_id])
+                            if (pad_token_id >= model.engram_token_map.size()) {
+                                throw std::runtime_error(format("engram pad token %u is outside the token map", pad_token_id));
+                            }
+                            model.engram_pad_id = model.engram_token_map[pad_token_id];
+                        }
+                        const size_t n_bucket = (size_t) (hparams.engram_max_ngram_size - 1) * hparams.engram_n_head;
+                        if (model.engram_multipliers.size() != (size_t) hparams.engram_n_layer * hparams.engram_max_ngram_size) {
+                            throw std::runtime_error("engram multiplier count does not match layers * ngram size");
+                        }
+                        if (model.engram_primes.size() != (size_t) hparams.engram_n_layer * n_bucket ||
+                            model.engram_offsets.size() != model.engram_primes.size()) {
+                            throw std::runtime_error("engram prime or offset count does not match layers * buckets");
+                        }
+                        for (uint64_t p : model.engram_primes) {
+                            if (p == 0) throw std::runtime_error("engram prime of zero would divide by zero in the hash");
+                        }
+                    }
+
                     uint32_t n_compress_ratios = 0;
                     if (ml.get_arr_n(LLM_KV_ATTENTION_COMPRESS_RATIOS, n_compress_ratios, false)) {
                         if (n_compress_ratios < hparams.n_layer) {
@@ -1900,6 +3085,91 @@ void llm_load_hparams(
                         }
                     }
 
+                    if (model.arch == LLM_ARCH_DEEPSEEK41) {
+                        // a source carries a compressor, a key owner indexer.attn_k, an index source
+                        // indexer.attn_q_b: walk the layers once and record who reads from whom
+                        hparams.dsv4_shared_streams = true;
+                        hparams.dsv41_kv_source.fill(-1);
+                        hparams.dsv41_index_key_source.fill(-1);
+                        hparams.dsv41_topk_source.fill(-1);
+                        int32_t last_kv = -1, last_key = -1, last_idx = -1;
+                        uint32_t csa_ratio = 0, hca_ratio = 0;
+                        uint32_t last_kv_ratio = 0;
+                        bool have_kv_source = false;
+                        hparams.dsv41_replay_boundary = -1;
+                        for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                            const bool has_comp  = ml.get_tensor_meta(format("blk.%u.attn_compressor_kv.weight", il).c_str()) != nullptr;
+                            const bool has_gate  = ml.get_tensor_meta(format("blk.%u.attn_compressor_gate.weight", il).c_str()) != nullptr;
+                            const bool has_idx_k = ml.get_tensor_meta(format("blk.%u.indexer.attn_k.weight", il).c_str()) != nullptr;
+                            const bool has_idx_q = ml.get_tensor_meta(format("blk.%u.indexer.attn_q_b.weight", il).c_str()) != nullptr;
+                            if (has_comp)  last_kv  = (int32_t) il;
+                            if (has_idx_k) last_key = (int32_t) il;
+                            if (has_idx_q) last_idx = (int32_t) il;
+                            const uint32_t r = hparams.dsv4_compress_ratios[il];
+                            if (r == 0) continue;
+                            if (has_comp && last_kv == (int32_t) il) {
+                                if (have_kv_source && r != last_kv_ratio && hparams.dsv41_replay_boundary < 0) {
+                                    hparams.dsv41_replay_boundary = (int32_t) il;
+                                }
+                                last_kv_ratio  = r;
+                                have_kv_source = true;
+                            }
+                            if (last_kv < 0 || last_key < 0 || last_idx < 0) {
+                                throw std::runtime_error(format("DeepSeek-V4.1 layer %u reads a compressed stream before any layer publishes one", il));
+                            }
+                            if (r != hparams.dsv4_compress_ratios[last_kv]) {
+                                throw std::runtime_error(format("DeepSeek-V4.1 layer %u compresses at ratio %u but reads layer %d, compressed at %u",
+                                            il, r, last_kv, hparams.dsv4_compress_ratios[last_kv]));
+                            }
+                            if (has_comp && !has_gate && r != 1) {
+                                throw std::runtime_error(format("DeepSeek-V4.1 layer %u pools %u tokens per row but has no pooling gate", il, r));
+                            }
+                            hparams.dsv41_kv_source[il]        = last_kv;
+                            hparams.dsv41_index_key_source[il] = last_key;
+                            hparams.dsv41_topk_source[il]      = last_idx;
+                            if (r == csa_ratio || r == hca_ratio) continue;
+                            if      (csa_ratio == 0) csa_ratio = r;
+                            else if (hca_ratio == 0) hca_ratio = r;
+                            else throw std::runtime_error("DeepSeek-V4.1 supports at most two compression ratios");
+                        }
+                        // a file with no compressed layers is pure sliding window attention; the
+                        // ratios only have to stay non-zero for the size arithmetic
+                        if (csa_ratio == 0) csa_ratio = 1;
+                        if (hca_ratio == 0) hca_ratio = csa_ratio;
+                        // V4 splits the two streams by role -- the indexed one at CSA_RATIO, the
+                        // other at HCA_RATIO. V4.1 does not: both of its streams carry index
+                        // sources (indexer.attn_q_b on layers 2, 8, 14 at ratio 2 and on 20, 24,
+                        // 28, 32, 36 at ratio 1 in the released Flash file), so these two hold the
+                        // file's compression segments in layer order and nothing reads them as
+                        // roles -- the cache arithmetic and the graph both go through the ratio.
+                        hparams.dsv4_csa_ratio = csa_ratio;
+                        hparams.dsv4_hca_ratio = hca_ratio;
+                        hparams.dsv4_csa_overlap = false;
+                        hparams.dsv4_hca_overlap = false;
+                        hparams.dsv4_hc_lag = true;
+                        hparams.dsv4_q_head_norm = false;
+                        LLAMA_LOG_INFO("%s: DeepSeek-V4.1 compressed streams: csa ratio %u, hca ratio %u, shared from source layers\n", __func__, csa_ratio, hca_ratio);
+                        if (hparams.dsv41_has_replay_segment()) {
+                            LLAMA_LOG_INFO("%s: DeepSeek-V4.1 causal encoder-decoder: layers 0..%d encode, %d..%u decode\n",
+                                    __func__, hparams.dsv41_replay_boundary - 1, hparams.dsv41_replay_boundary, hparams.n_layer - 1);
+                        }
+                    }
+                    if (hparams.is_v41_separate()) {
+                        {
+                            uint32_t src = 0;
+                            if (ml.get_key(LLM_KV_CANDIDATE_SOURCE_LAYER, src, false)) {
+                                hparams.dsv4_candidate_source_layer = (int32_t) src;
+                            }
+                        }
+                        ml.get_key(LLM_KV_CANDIDATE_BLOCK_SIZE,  hparams.dsv4_candidate_block_size,  false);
+                        ml.get_key(LLM_KV_CANDIDATE_TOPK_BLOCKS, hparams.dsv4_candidate_topk_blocks, false);
+                        if (hparams.dsv4_candidate_source_layer < 0) { hparams.dsv4_candidate_source_layer = 20; }
+                        if (hparams.dsv4_candidate_block_size == 0)  { hparams.dsv4_candidate_block_size  = 8; }
+                        if (hparams.dsv4_candidate_topk_blocks == 0) { hparams.dsv4_candidate_topk_blocks = 2048; }
+                        LLAMA_LOG_INFO("%s: DSV4.1 hierarchical indexer: candidate source layer = %d, block size = %u, top-k blocks = %u\n",
+                                __func__, hparams.dsv4_candidate_source_layer,
+                                hparams.dsv4_candidate_block_size, hparams.dsv4_candidate_topk_blocks);
+                    }
                     if (hparams.dsv4_hc_mult == 0) {
                         throw std::runtime_error("DeepSeek-V4 hyper_connection.count is missing and could not be inferred");
                     }
@@ -1949,7 +3219,7 @@ void llm_load_hparams(
                         hparams.n_rot != 64) {
                         LLAMA_LOG_ERROR("==========================================================================\n");
                         LLAMA_LOG_ERROR("Detected incompatible DeepSeek model without a known way to fix it.\n");
-                        LLAMA_LOG_ERROR("Sorry, uknown model => cannot fix it => bailing out\n");
+                        LLAMA_LOG_ERROR("Sorry, unknown model => cannot fix it => bailing out\n");
                         LLAMA_LOG_ERROR("==========================================================================\n");
                         GGML_ABORT("Fatal error");
                     }
@@ -1966,6 +3236,12 @@ void llm_load_hparams(
                     if (!hparams.dflash_dsv4) {
                         throw std::runtime_error("dflash: hyper_connection.count is required for the official DSV4 schema");
                     }
+                    // a V4.1 draft lags its hyper-connection mixes and collapses the output with the last
+                    // FFN's mix, as the body does; the absence of output_hc_base.weight is the signature
+                    hparams.dflash_dsv41 = ml.get_tensor_meta("output_hc_base.weight") == nullptr;
+                    hparams.dflash_block_bidir = hparams.dflash_dsv41;
+                    LLAMA_LOG_INFO("%s: DSV4 draft flavor = %s\n", __func__,
+                            hparams.dflash_dsv41 ? "V4.1 (lagged hyper-connections, no output head)" : "V4");
 
                     ml.get_key("dflash.block_size", hparams.dflash_block_size, true);
                     ml.get_key(LLM_KV_TOKENIZER_MASK_ID, hparams.dflash_mask_token_id, true);
@@ -1990,6 +3266,198 @@ void llm_load_hparams(
                         }
                     }
                     validate_dflash_hparams(hparams, model.arch);
+                }
+            } break;
+        case LLM_ARCH_KIMI_K3:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,          hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,        hparams.n_embd_head_v_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,             hparams.n_lora_q, false);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,            hparams.n_lora_kv);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,                   hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_KDA_HEAD_DIM,                      hparams.ssm_d_state);
+                ml.get_key(LLM_KV_KDA_GATE_LOWER_BOUND,              hparams.kda_gate_lower_bound, false);
+                if (hparams.kda_gate_lower_bound == 0.0f) {
+                    hparams.kda_gate_lower_bound = -INFINITY;
+                }
+
+                uint32_t n_kda_head = 0;
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
+                    if (hparams.recurrent_layer_arr[il]) {
+                        n_kda_head = hparams.n_head_arr[il];
+                    }
+                }
+
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner, false);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank, false);
+
+                if (hparams.ssm_dt_rank == 0) {
+                    hparams.ssm_dt_rank = n_kda_head;
+                }
+                hparams.ssm_n_group = n_kda_head;
+                if (hparams.ssm_d_inner == 0) {
+                    hparams.ssm_d_inner = hparams.ssm_d_state * hparams.ssm_dt_rank;
+                }
+                GGML_ASSERT(hparams.ssm_d_state > 0 && hparams.ssm_d_conv > 0);
+                GGML_ASSERT(hparams.ssm_d_inner % hparams.ssm_dt_rank == 0);
+
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,               hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
+                ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,              hparams.moe_latent_size, false);
+
+                ml.get_key(LLM_KV_ATTN_RES_BLOCK_SIZE,               hparams.attn_res_block_size);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,              hparams.situ_beta);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,       hparams.situ_linear_beta);
+
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    if (!hparams.recurrent_layer_arr[il]) {
+                        hparams.n_head_kv_arr[il] = 1;
+                    }
+                }
+
+                model.type = e_model::MODEL_UNKNOWN;
+            } break;
+        case LLM_ARCH_GLM5NEXT:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                // The DSA lightning-indexer k_norm is a plain (non-RMS) LayerNorm built via
+                // LLM_NORM, which uses hparams.f_norm_eps in ggml_norm(). The GGUF only carries
+                // the RMS eps, so mirror it as the DEEPSEEK4/GLM_DSA blocks do.
+                if (hparams.f_norm_eps <= 0.0f) {
+                    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps, false);
+                    if (hparams.f_norm_eps <= 0.0f) {
+                        hparams.f_norm_eps = hparams.f_norm_rms_eps;
+                    }
+                }
+
+                // The NextN/MTP block is appended after the trunk; trunk-only GGUFs still load
+                ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS, hparams.nextn_predict_layers, false);
+                // believe the tensors: a stale count hides the last real layer
+                if (hparams.nextn_predict_layers > 0) {
+                    const std::string probe = LLM_TN(LLM_ARCH_GLM5NEXT)(LLM_TENSOR_NEXTN_EH_PROJ, "weight",
+                            hparams.n_layer - hparams.nextn_predict_layers);
+                    if (ml.get_tensor_meta(probe.c_str()) == nullptr) {
+                        hparams.nextn_predict_layers = 0;
+                    }
+                }
+
+                // MLA. GLM-5.3-Flash is nope-only (rope.dimension_count == 0), so n_rot stays 0 and
+                // the whole q head is the NoPE part
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,      hparams.n_lora_q);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,     hparams.n_lora_kv);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   hparams.n_embd_head_k_full);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, hparams.n_embd_head_v_full);
+
+                // MoE with shared experts; GLM-5.3-Flash uses sigmoid gating
+                ml.get_key(LLM_KV_EXPERT_COUNT,                hparams.n_expert);
+                ml.get_key(LLM_KV_EXPERT_USED_COUNT,           hparams.n_expert_used);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,         hparams.n_expert_shared, false);
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+                if (hparams.n_ff_shexp == 0 && hparams.n_expert_shared > 0) {
+                    hparams.n_ff_shexp = hparams.n_ff_exp;
+                }
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,        hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,         hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,          hparams.expert_gating_func, false);
+                if (hparams.expert_gating_func == LLM_EXPERT_GATING_FUNC_TYPE_NONE) {
+                    hparams.expert_gating_func = LLM_EXPERT_GATING_FUNC_SIGMOID;
+                }
+                // clamped SwiGLU (gate clamped before the SiLU, deepseek4 semantics)
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_EXP,     hparams.swiglu_limits,        hparams.n_layer, false);
+                if (!ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP_SHEXP, hparams.swiglu_limits_shared, hparams.n_layer, false)) {
+                    hparams.swiglu_limits_shared = hparams.swiglu_limits;
+                }
+
+                // DSA k-pool indexer. Absent in a GGUF without indexer weights, which then
+                // runs dense MLA; indexer_block_size (kpool) is the tokens-per-compressed-key cell
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head,    false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size, false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k,     false);
+                ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,      hparams.indexer_block_size, false);
+                if (hparams.indexer_head_size > 0) {
+                    GGML_ASSERT(hparams.indexer_n_head > 0 && "GLM5NEXT indexer key length without indexer head count");
+                    if (hparams.indexer_block_size > 0 && hparams.indexer_top_k > 0 &&
+                            hparams.indexer_top_k % hparams.indexer_block_size != 0) {
+                        LLAMA_LOG_WARN("%s: indexer.top_k (%u) is not a multiple of indexer.kpool (%u); top-k will be clamped to whole pools\n",
+                                __func__, hparams.indexer_top_k, hparams.indexer_block_size);
+                    }
+                }
+
+                // hyper-connections (mHC) wrap every trunk attention/FFN block
+                ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult);
+                ml.get_key(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, hparams.dsv4_hc_sinkhorn_iters);
+                if (!ml.get_key(LLM_KV_HYPER_CONNECTION_EPSILON, hparams.dsv4_hc_eps, false)) {
+                    hparams.dsv4_hc_eps = hparams.f_norm_rms_eps;
+                }
+                if (hparams.dsv4_hc_mult == 0) {
+                    throw std::runtime_error("GLM5NEXT: hyper_connection.count is required");
+                }
+                if (hparams.dsv4_hc_sinkhorn_iters == 0) {
+                    throw std::runtime_error("GLM5NEXT: hyper_connection.sinkhorn_iterations is required");
+                }
+
+                // KDA (kimi-k3 low-rank parameterization on the KDA layers)
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL, hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_KDA_HEAD_DIM, hparams.ssm_d_state, false);
+                if (hparams.ssm_d_state == 0) {
+                    // older converters store the KDA head dim as ssm.state_size
+                    ml.get_key(LLM_KV_SSM_STATE_SIZE, hparams.ssm_d_state);
+                }
+                ml.get_key(LLM_KV_KDA_GATE_LOWER_BOUND, hparams.kda_gate_lower_bound, false);
+                if (hparams.kda_gate_lower_bound == 0.0f) {
+                    hparams.kda_gate_lower_bound = -5.0f;
+                }
+                GGML_ASSERT(hparams.kda_gate_lower_bound < 0.0f && "GLM5NEXT: only the bounded sigmoid gate is implemented");
+                hparams.ssm_dt_rank = hparams.n_head();
+                // no ssm.inner_size key in the GGUF: d_inner = head_dim * num_heads
+                hparams.ssm_d_inner = hparams.ssm_d_state * hparams.ssm_dt_rank;
+                // ssm_n_group (num KDA heads) is not in the GGUF; derive from n_head like bailingmoe3
+                if (!ml.get_key(LLM_KV_SSM_GROUP_COUNT, hparams.ssm_n_group, false)) {
+                    hparams.ssm_n_group = hparams.n_head();
+                }
+
+                // per-layer head_count_kv array: 0 marks the KDA (linear-attention) layers, 1 the MLA
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
+                }
+                // unlike GLM-5.2 IndexShare, every MLA layer computes its own DSA top-k
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.indexer_is_full[il] = !hparams.recurrent_layer_arr[il];
+                }
+
+                hparams.n_layer_kv_from_start = hparams.n_layer - hparams.nextn_predict_layers;
+
+                switch (hparams.n_layer - hparams.nextn_predict_layers) {
+                    case 45: model.type = e_model::MODEL_312B_A17B; break; // GLM-5.3-Flash
+                    default: model.type = e_model::MODEL_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_RICURSIVE:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
+                ml.get_key(LLM_KV_EMBEDDING_SCALE,             hparams.f_embedding_scale, false);
+                ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.swa_layers, hparams.n_layer);
+
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.rope_pattern[il] = hparams.swa_layers[il];
+                }
+
+                hparams.swiglu_limits.fill(0.0f);
+                ml.get_key_or_arr(LLM_KV_SWIGLU_CLAMP, hparams.swiglu_limits, hparams.n_layer, false);
+                hparams.swiglu_limits_shared = hparams.swiglu_limits;
+
+                switch (hparams.n_layer) {
+                    case 80: model.type = e_model::MODEL_65B; break;
+                    default: model.type = e_model::MODEL_UNKNOWN;
                 }
             } break;
         case LLM_ARCH_MUSE_GLIMMER:
@@ -2028,5 +3496,20 @@ void llm_load_hparams(
         hparams.use_alibi = true;
     }
 
+    // qwen3next-family packed recurrent state layout, kept as an explicit flag:
+    // Nemotron-H also has ssm_n_group > 0 but uses the standard Mamba-2 layout
+    // (conv state in the k-side row, d_state * d_inner recurrent state).
+    hparams.use_qnext_state_layout = llm_arch_uses_qnext_state_layout(model.arch);
+
     hparams.rope_type = llama_rope_type(&model);
+}
+
+bool llama_hparams::is_v41_separate() {
+    static const bool is_separate = [] () -> bool {
+        if (auto env = std::getenv("V41_SEPARATE"); env != nullptr && env[0] == '0') {
+            return false;
+        }
+        return true;
+    }();
+    return is_separate;
 }
