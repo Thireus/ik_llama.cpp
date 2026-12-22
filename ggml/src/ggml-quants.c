@@ -14500,7 +14500,7 @@ static void quantize_row_iq1_s_impl(const float * restrict x, void * restrict vy
     const int      * kmap_q2xs       = iq2_data[gindex].map;
     const uint16_t * kneighbors_q2xs = iq2_data[gindex].neighbours;
 
-    // without importance weights the rows are weighted by x^2, as IQ1_M does, instead of aborting
+    // without importance weights every value gets unit importance (as quantize_row_iq1_s_ref does), instead of aborting
     GGML_ASSERT(kgrid_q2xs      && "forgot to call ggml_quantize_init()?");
     GGML_ASSERT(kmap_q2xs       && "forgot to call ggml_quantize_init()?");
     GGML_ASSERT(kneighbors_q2xs && "forgot to call ggml_quantize_init()?");
@@ -14537,7 +14537,7 @@ static void quantize_row_iq1_s_impl(const float * restrict x, void * restrict vy
                 const float * qw = quant_weights + QK_K*ibl + block_size*ib;
                 for (int i = 0; i < block_size; ++i) weight[i] = qw[i] * sqrtf(sigma2 + xb[i]*xb[i]);
             } else {
-                for (int i = 0; i < block_size; ++i) weight[i] = xb[i]*xb[i];
+                for (int i = 0; i < block_size; ++i) weight[i] = sqrtf(sigma2 + xb[i]*xb[i]);
             }
             int best_shift;
             iq1s_process_1block(block_size, xb, weight, L, &scales[ib], index, &best_shift, pairs, sumx, sumw);
