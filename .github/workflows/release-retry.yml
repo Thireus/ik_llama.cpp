@@ -94,12 +94,25 @@ jobs:
             echo "Not re-running: the run is $status"
             exit 0
           fi
+          # The jobs of one attempt, into $jobs. Pages of 30: GitHub answers 502 to pages of 100 of
+          # these jobs. A list that cannot be read stops here, so that it never reads as "no such job".
+          list_jobs() { # attempt
+            for _ in 1 2 3 4 5; do
+              jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/attempts/$1/jobs?per_page=30" --jq '.jobs[]') && return 0
+              sleep 30
+            done
+            echo "::error::Cannot list the jobs of attempt $1 of $url"
+            exit 1
+          }
+          count_jobs() { # jq condition
+            jq -s "map(select($1)) | length" <<< "$jobs"
+          }
           if [ "$conclusion" = cancelled ]; then
             # Jobs stopped at the 6 h job limit end "cancelled", and GitHub may then conclude the
             # whole run "cancelled". Such a run is re-run; one cancelled by hand is left alone.
-            cut=$(gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/attempts/$attempt/jobs?per_page=100" \
-              --jq '.jobs[] | select(.conclusion == "cancelled" and .started_at != null and .completed_at != null)
-                    | select((.completed_at | fromdate) - (.started_at | fromdate) >= 21300) | .name' | wc -l)
+            list_jobs "$attempt"
+            cut=$(count_jobs '.conclusion == "cancelled" and .started_at != null and .completed_at != null
+                              and (.completed_at | fromdate) - (.started_at | fromdate) >= 21300')
             if [ "$cut" -eq 0 ]; then
               echo "Not re-running: the run concluded cancelled and no job reached the 6 h limit"
               exit 0
@@ -112,12 +125,9 @@ jobs:
           # A job that got no runner ends cancelled with no steps and no runner name.
           NO_RUNNER='.conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == ""'
           OTHER_BAD='(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") and ((.steps | length) > 0 or (.runner_name // "") != "")'
-          count_jobs() { # attempt, jq condition
-            gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/attempts/$1/jobs?per_page=100" \
-              --jq ".jobs[] | select($2) | .name" | wc -l
-          }
           only_no_runner() {
-            [ "$(count_jobs "$attempt" "$NO_RUNNER")" -gt 0 ] && [ "$(count_jobs "$attempt" "$OTHER_BAD")" -eq 0 ]
+            list_jobs "$attempt"
+            [ "$(count_jobs "$NO_RUNNER")" -gt 0 ] && [ "$(count_jobs "$OTHER_BAD")" -eq 0 ]
           }
           no_runner=0
           if only_no_runner; then
