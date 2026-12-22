@@ -2419,7 +2419,10 @@ jobs:
   request-retry:
     # The schedule of release-retry.yml fires a few times a day at best, and workflow_run does not
     # fire for runs started with GITHUB_TOKEN, so the run itself asks for its re-run when it ends.
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    # always(), not !cancelled(): when the only bad need is a job that got no runner (it ends
+    # "cancelled"), cancelled() is true here and the job would be skipped. A run cancelled by
+    # hand is left alone by release-retry.yml.
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'main' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
 
     permissions:
       actions: write # dispatch release-retry.yml

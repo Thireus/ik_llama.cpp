@@ -20,6 +20,11 @@ name: Release retry
 # workflow_run, so the hourly schedule checks the latest Release run as a
 # safety net; both paths read the run's current state first, so one failure is
 # re-run once.
+#
+# A job that never gets a runner (GitHub's macOS arm64 machines are often short)
+# ends "cancelled" after 15 minutes with no steps. When those are the only
+# failures, this job stays with the run and re-runs them after a short pause until
+# one starts, up to MAX_ATTEMPTS_NO_RUNNER attempts in all.
 
 on:
   workflow_run:
@@ -44,6 +49,8 @@ permissions:
 
 env:
   MAX_RERUNS: 5
+  MAX_ATTEMPTS_NO_RUNNER: 20 # when the only failed jobs got no runner
+  NO_RUNNER_PAUSE_MINUTES: 10
   RELEASE_WORKFLOW: release.yml
   RELEASE_BRANCH: main
   MAX_AGE_HOURS: 48 # the schedule path leaves older runs alone
@@ -53,7 +60,7 @@ env:
 jobs:
   retry:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 350 # long enough to keep re-running jobs that got no runner
 
     steps:
       - name: Re-run failed jobs
@@ -102,8 +109,27 @@ jobs:
             echo "Not re-running: the run concluded $conclusion"
             exit 0
           fi
-          if [ "$attempt" -ge $((MAX_RERUNS + 1)) ]; then
-            echo "::warning::Not re-running: attempts exhausted ($attempt attempts, at most $MAX_RERUNS re-runs) for $url"
+          # A job that got no runner ends cancelled with no steps and no runner name.
+          NO_RUNNER='.conclusion == "cancelled" and (.steps | length) == 0 and (.runner_name // "") == ""'
+          OTHER_BAD='(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "cancelled") and ((.steps | length) > 0 or (.runner_name // "") != "")'
+          count_jobs() { # attempt, jq condition
+            gh api --paginate "repos/$GH_REPO/actions/runs/$run_id/attempts/$1/jobs?per_page=100" \
+              --jq ".jobs[] | select($2) | .name" | wc -l
+          }
+          only_no_runner() {
+            [ "$(count_jobs "$attempt" "$NO_RUNNER")" -gt 0 ] && [ "$(count_jobs "$attempt" "$OTHER_BAD")" -eq 0 ]
+          }
+          no_runner=0
+          if only_no_runner; then
+            no_runner=1
+            max_attempts=$MAX_ATTEMPTS_NO_RUNNER
+            echo "The only failed jobs of attempt $attempt got no runner"
+          else
+            max_attempts=$((MAX_RERUNS + 1))
+          fi
+
+          if [ "$attempt" -ge "$max_attempts" ]; then
+            echo "::warning::Not re-running: attempts exhausted ($attempt attempts, at most $max_attempts) for $url"
             exit 0
           fi
           if [ -z "$EVENT_RUN_ID" ]; then
@@ -114,6 +140,34 @@ jobs:
             fi
           fi
 
-          echo "Re-running the failed jobs of $url: attempt $((attempt + 1)) (re-run $attempt of $MAX_RERUNS)"
-          gh run rerun "$run_id" --failed
-          echo "Re-run $attempt of $MAX_RERUNS requested for $url" >> "$GITHUB_STEP_SUMMARY"
+          while :; do
+            echo "Re-running the failed jobs of $url: attempt $((attempt + 1)) (at most $max_attempts)"
+            gh run rerun "$run_id" --failed
+            echo "Attempt $((attempt + 1)) requested for $url" >> "$GITHUB_STEP_SUMMARY"
+            [ "$no_runner" = 1 ] || exit 0
+
+            # Stay with the run while only jobs without a runner fail; any other outcome is
+            # left to the request-retry job of the new attempt.
+            prev=$attempt
+            for ((i = 0; i < 120; i++)); do
+              sleep 60
+              read -r status conclusion attempt < <(gh api "repos/$GH_REPO/actions/runs/$run_id" \
+                --jq '[.status, (.conclusion // "none"), .run_attempt] | @tsv') || continue
+              [ "$attempt" -gt "$prev" ] && [ "$status" = completed ] && break
+            done
+            echo "Attempt $attempt: status $status, conclusion $conclusion"
+            if [ "$status" != completed ] || [ "$conclusion" != failure ] || ! only_no_runner; then
+              exit 0
+            fi
+            if [ "$attempt" -ge "$max_attempts" ]; then
+              echo "::warning::Not re-running: attempts exhausted ($attempt attempts, at most $max_attempts) for $url"
+              exit 0
+            fi
+            echo "The only failed jobs of attempt $attempt got no runner: next try in $NO_RUNNER_PAUSE_MINUTES min"
+            sleep $((NO_RUNNER_PAUSE_MINUTES * 60))
+            read -r status latest < <(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq '[.status, .run_attempt] | @tsv')
+            if [ "$status" != completed ] || [ "$latest" != "$attempt" ]; then
+              echo "The run was re-run meanwhile (attempt $latest, $status): leaving it"
+              exit 0
+            fi
+          done
