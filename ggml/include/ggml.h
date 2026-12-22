@@ -3378,6 +3378,21 @@ extern "C" {
                const float * imatrix,
                const struct quantize_user_data * user_data);
 
+    // The mean-input rule: a post-pass on rows that ggml_quantize_chunk has just written from the same src and imatrix.
+    // imatrix holds the second moment E[x^2] of every input column and mean the first moment E[x]. Codes are moved so
+    // that each row's quantization error along the mean input cancels, where that costs less error than it removes.
+    // The output stays a standard block of the type. Returns the number of rows changed, or -1 (dst untouched) if the
+    // type or the row size is not supported.
+    GGML_API bool    ggml_quantize_mean_rule_supported(enum ggml_type type);
+    GGML_API int64_t ggml_quantize_mean_rule(
+            enum ggml_type   type,
+               const float * src,
+                      void * dst,
+                   int64_t   nrows,
+                   int64_t   n_per_row,
+               const float * imatrix,
+               const float * mean);
+
     //
     // gguf
     //

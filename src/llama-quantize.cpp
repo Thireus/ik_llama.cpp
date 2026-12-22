@@ -1165,9 +1165,41 @@ static size_t do_quantize_cuda_quantize_split(const ggml_tensor * tensor, ggml_t
 }
 #endif
 
+// The mean-input rule on the rows do_quantize has just written; rows are independent, so the work is split in jobs of rows.
+static void apply_mean_rule(int nthread, const ggml_tensor * tensor, ggml_type new_type, const float * f32_data, char * new_data,
+        const float * imatrix, const float * mean) {
+    const int64_t n_per_row = tensor->ne[0], nrows = tensor->ne[1], nmat = tensor->ne[2];
+    const size_t row_size = ggml_row_size(new_type, n_per_row);
+    constexpr int64_t rows_per_job = 64;
+    const int64_t jobs_per_mat = (nrows + rows_per_job - 1)/rows_per_job;
+    const int64_t njobs = nmat*jobs_per_mat;
+    std::atomic<int64_t> next{0}, changed{0};
+    auto work = [&]() {
+        while (true) {
+            const int64_t job = next++;
+            if (job >= njobs) break;
+            const int64_t i02 = job/jobs_per_mat, r0 = (job%jobs_per_mat)*rows_per_job;
+            const int64_t nr = std::min(rows_per_job, nrows - r0);
+            const int64_t n = ggml_quantize_mean_rule(new_type, f32_data + (i02*nrows + r0)*n_per_row, new_data + (i02*nrows + r0)*row_size,
+                    nr, n_per_row, imatrix + i02*n_per_row, mean + i02*n_per_row);
+            if (n > 0) changed += n;
+        }
+    };
+    std::vector<std::thread> workers;
+    for (int i = 1; i < nthread; ++i) workers.emplace_back(work);
+    work();
+    for (auto & w : workers) w.join();
+    LLAMA_LOG_INFO("mean rule: %lld of %lld rows changed .. ", (long long)changed.load(), (long long)(nmat*nrows));
+}
+
 static void do_quantize(int nthread, const ggml_tensor * tensor, ggml_type new_type, const float * f32_data, char * new_data,
         const float * imatrix, std::vector<std::thread> & workers, size_t & new_size, int chunk_size_multiplier,
-        const llama_model_quantize_params * params) {
+        const llama_model_quantize_params * params, const float * mean = nullptr) {
+    if (mean && imatrix && tensor->ne[3] <= 1 && ggml_quantize_mean_rule_supported(new_type)) {
+        do_quantize(nthread, tensor, new_type, f32_data, new_data, imatrix, workers, new_size, chunk_size_multiplier, params);
+        apply_mean_rule(nthread, tensor, new_type, f32_data, new_data, imatrix, mean);
+        return;
+    }
 #ifdef GGML_USE_CUDA
     if (params->cuda_quantize) {
         // ne[3] > 1 stays on CPU (unthreaded 4th dim).
@@ -1254,13 +1286,13 @@ static void do_quantize(int nthread, const ggml_tensor * tensor, ggml_type new_t
 static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_type new_type,
         std::vector<no_init<float>> & f32_buf, std::vector<no_init<uint8_t>> & work, std::ostream & fout,
         const float * imatrix, std::vector<std::thread> & workers, size_t & new_size, int chunk_size_multiplier,
-        const llama_model_quantize_params * params) {
+        const llama_model_quantize_params * params, const float * mean = nullptr) {
     const int64_t n_per_row = tensor->ne[0];
     const int64_t max_slab_elements = params->slab_size / sizeof(float);
     const int64_t nslices = tensor->ne[2]*tensor->ne[3];
     ggml_tensor slab = *tensor;
     new_size = 0;
-    auto quantize_slab = [&](int64_t nelements, const float * slab_imatrix) {
+    auto quantize_slab = [&](int64_t nelements, const float * slab_imatrix, const float * slab_mean) {
         const float * f32_data = (const float *)slab.data;
         if (tensor->type != GGML_TYPE_F32) {
             llama_tensor_dequantize_internal(&slab, f32_buf, workers, nelements, nthread);
@@ -1268,7 +1300,7 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
         }
         size_t slab_size = 0;
         do_quantize(nthread, &slab, new_type, f32_data, (char *)work.data(),
-                slab_imatrix, workers, slab_size, chunk_size_multiplier, params);
+                slab_imatrix, workers, slab_size, chunk_size_multiplier, params, slab_mean);
         fout.write((const char *)work.data(), slab_size);
         new_size += slab_size;
     };
@@ -1283,7 +1315,7 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
             slab.ne[2] = n;
             slab.ne[3] = 1;
             slab.data  = (char *)tensor->data + first*tensor->nb[2];
-            quantize_slab(n*slice_elements, imatrix ? imatrix + first*n_per_row : nullptr);
+            quantize_slab(n*slice_elements, imatrix ? imatrix + first*n_per_row : nullptr, mean ? mean + first*n_per_row : nullptr);
         }
     } else {
         const int64_t nrows         = ggml_nrows(tensor);
@@ -1298,7 +1330,7 @@ static void do_quantize_slabbed(int nthread, const ggml_tensor * tensor, ggml_ty
             slab.ne[2] = 1;
             slab.ne[3] = 1;
             slab.data  = (char *)tensor->data + first*tensor->nb[1];
-            quantize_slab(n*n_per_row, imatrix);
+            quantize_slab(n*n_per_row, imatrix, mean);
         }
     }
 }
@@ -1373,7 +1405,7 @@ static void nt_restore_exact_values(llama_model_loader & ml, int i_cols, int i_v
 }
 
 static const float * find_imatrix_data(const std::string & name, size_t expected_size,
-        const std::unordered_map<std::string, std::vector<float>> * imatrix_data) {
+        const std::unordered_map<std::string, std::vector<float>> * imatrix_data, bool verbose = true) {
     const float * imatrix = nullptr;
     if (imatrix_data) {
         auto it = imatrix_data->find(name);
@@ -1417,11 +1449,11 @@ static const float * find_imatrix_data(const std::string & name, size_t expected
             }
         }
         if (it == imatrix_data->end()) {
-            LLAMA_LOG_INFO("Did not find input imatrix data for %s\n", name.c_str());
+            if (verbose) LLAMA_LOG_INFO("Did not find input imatrix data for %s\n", name.c_str());
         } else {
             if (it->second.size() == expected_size) {
                 imatrix = it->second.data();
-            } else {
+            } else if (verbose) {
                 LLAMA_LOG_INFO("imatrix size %d is different from expected size %d for tensor %s -> ignoring\n",
                         int(it->second.size()), int(expected_size), name.c_str());
             }
@@ -1595,6 +1627,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         ftype = model.ftype == LLAMA_FTYPE_MOSTLY_F8_E4M3 ? LLAMA_FTYPE_MOSTLY_F8_E4M3_KS : model.ftype;
     }
     const std::unordered_map<std::string, std::vector<float>> * imatrix_data = nullptr;
+    const auto * imatrix_mean_data = params->only_repack ? nullptr : static_cast<const std::unordered_map<std::string, std::vector<float>>*>(params->imatrix_mean);
     if (!params->only_repack && the_imatrix) {
         imatrix_data = static_cast<const std::unordered_map<std::string, std::vector<float>>*>(the_imatrix);
         if (imatrix_data) {
@@ -2197,6 +2230,7 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             const int64_t nelements = ggml_nelements(tensor);
 
             auto imatrix = find_imatrix_data(name, tensor->ne[0]*tensor->ne[2], imatrix_data);
+            auto imatrix_mean = imatrix ? find_imatrix_data(name, tensor->ne[0]*tensor->ne[2], imatrix_mean_data, false) : nullptr;
             if (!params->ignore_imatrix_rules && !imatrix) {
                 bool is_very_low_bpw_quant = new_type == GGML_TYPE_IQ2_XXS    ||
                                              new_type == GGML_TYPE_IQ2_XXS_R4 ||
@@ -2268,14 +2302,14 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
 
                 if (use_slabs) {
                     do_quantize_slabbed(nthread, tensor, new_type, f32_conv_buf, work, fout, imatrix, workers,
-                            new_size, chunk_size_multiplier, params);
+                            new_size, chunk_size_multiplier, params, imatrix_mean);
                     new_data = work.data();
                     written = true;
                 } else if (is_extra_output) {
                     auto cur_size = ggml_nbytes(tensor);
                     if (new_type != tensor->type) {
                         do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
-                                new_size, chunk_size_multiplier, params);
+                                new_size, chunk_size_multiplier, params, imatrix_mean);
                         gguf_set_tensor_type(ctx_outs[cur_split], name.c_str(), new_type);
                         gguf_set_tensor_data(ctx_outs[cur_split], name.c_str(), new_data, new_size);
                         fout.write((const char *) new_data, new_size);
@@ -2309,12 +2343,12 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
                     fflush(stdout);
 
                     do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
-                        new_size, 1, params);
+                        new_size, 1, params, imatrix_mean);
 
                     name = extra.name;
                 } else {
                     do_quantize(nthread, tensor, new_type, f32_data, (char *)new_data, imatrix, workers,
-                            new_size, chunk_size_multiplier, params);
+                            new_size, chunk_size_multiplier, params, imatrix_mean);
                     if (plan[i].nt_cols) {
                         GGML_ASSERT(new_type == plan[i].new_type && "NT companion tensors planned, but the type changed");
                         nt_exact_values(new_type, tensor, f32_data, (const char *)new_data, imatrix, nthread, nt_cols_buf, nt_vals_buf);
