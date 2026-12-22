@@ -10285,6 +10285,7 @@ struct llama_model_quantize_params llama_model_quantize_default_params() {
         /*.cuda_quantize_devices            =*/ {},
         /*.cuda_quantize_split              =*/ {},
         /*.imatrix                        =*/ nullptr,
+        /*.imatrix_mean                   =*/ nullptr,
         /*.kv_overrides                   =*/ nullptr,
         /*.custom_quants                  =*/ nullptr,
         /*.repack_pattern                 =*/ nullptr,

@@ -3378,6 +3378,17 @@ extern "C" {
                const float * imatrix,
                const struct quantize_user_data * user_data);
 
+    // returns the number of rows changed, or -1 if the type has no mean-input rule
+    GGML_API bool    ggml_quantize_mean_rule_supported(enum ggml_type type);
+    GGML_API int64_t ggml_quantize_mean_rule(
+            enum ggml_type   type,
+               const float * src,
+                      void * dst,
+                   int64_t   nrows,
+                   int64_t   n_per_row,
+               const float * imatrix,
+               const float * mean);
+
     //
     // gguf
     //

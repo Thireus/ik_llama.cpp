@@ -163,13 +163,14 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
 //
 [[noreturn]]
 static void usage(const char * executable) {
-    printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--hide-imatrix] [--ignore-imatrix-rules] [--dry-run] [--slab-size] [--cuda-quantize] [-dev/--device] [-ts/--tensor-split] [--include-weights] [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--per-layer-token-embedding-type] [--extra-output-tensor] [--fudge-factors] [--ffn-gate-inp-type] [--attn-q-type] [--attn-k-type] [--attn-v-type] [--attn-qkv-type] [--attn-output-type] [--ffn-gate-type] [--ffn-down-type] [--ffn-up-type] [--repack] [--repack-pattern] [--keep-split] [--partial-requant] [--override-kv] [--analytical-imatrix output_file] [--estimate-imatrix] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n", executable);
+    printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--hide-imatrix] [--ignore-imatrix-rules] [--mean-rule] [--dry-run] [--slab-size] [--cuda-quantize] [-dev/--device] [-ts/--tensor-split] [--include-weights] [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--per-layer-token-embedding-type] [--extra-output-tensor] [--fudge-factors] [--ffn-gate-inp-type] [--attn-q-type] [--attn-k-type] [--attn-v-type] [--attn-qkv-type] [--attn-output-type] [--ffn-gate-type] [--ffn-down-type] [--ffn-up-type] [--repack] [--repack-pattern] [--keep-split] [--partial-requant] [--override-kv] [--analytical-imatrix output_file] [--estimate-imatrix] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n", executable);
     printf("  --allow-requantize: Allows requantizing tensors that have already been quantized. Warning: This can severely reduce quality compared to quantizing from 16bit or 32bit\n");
     printf("  --leave-output-tensor: Will leave output.weight un(re)quantized. Increases model size but may also increase quality, especially when requantizing\n");
     printf("  --pure: Disable k-quant mixtures and quantize all tensors to the same type\n");
     printf("  --imatrix file_name: use data in file_name as importance matrix for quant optimizations\n");
     printf("  --hide-imatrix: do not store imatrix details in the quantized model\n");
     printf("  --ignore-imatrix-rules: ignore importance matrix rules when quantizing\n");
+    printf("  --mean-rule: use the first moments of the imatrix file (llama-imatrix --first-moments) to cancel each row's error along the mean input (IQ2_K, IQ2_KS, IQ2_KL, IQ2_S, IQ2_KT, IQ3_KS, IQ3_KT, IQ4_KS)\n");
     printf("  --dry-run: show what would be quantized without actually writing the output file\n");
     printf("  --slab-size N: process tensors larger than N MiB of f32 in slabs of up to N MiB, or of one expert slice or row group if that is larger (default: 1024, 0 = never)\n");
     printf("  --cuda-quantize: quantize IQ4_KT, IQ3_KT, IQ2_KT, IQ1_KT, IQ3_KS, IQ4_KS, IQ4_KS_R4, IQ4_KS_R16, IQ5_KS, IQ5_KS_R4, IQ4_NT and IQ3_NT tensors on a CUDA device; other types use the CPU\n");
@@ -286,14 +287,35 @@ static int load_imatrix(const std::string & imatrix_file, std::string & imatrix_
     return m_last_call;
 }
 
+static void split_mean_entries(std::unordered_map<std::string, std::vector<float>> & imatrix_data,
+        std::unordered_map<std::string, std::vector<float>> & imatrix_mean) {
+    const std::string suffix = ".in_mean";
+    for (auto it = imatrix_data.begin(); it != imatrix_data.end(); ) {
+        const auto & name = it->first;
+        if (name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            std::string stem = name.substr(0, name.size() - suffix.size());
+            std::string base = imatrix_data.count(stem + ".weight") || !imatrix_data.count(stem) ? stem + ".weight" : stem;
+            imatrix_mean[base] = std::move(it->second);
+            it = imatrix_data.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 static int prepare_imatrix(const std::string & imatrix_file,
         std::string & imatrix_dataset,
         const std::vector<std::string> & included_weights,
         const std::vector<std::string> & excluded_weights,
-        std::unordered_map<std::string, std::vector<float>> & imatrix_data) {
+        std::unordered_map<std::string, std::vector<float>> & imatrix_data,
+        std::unordered_map<std::string, std::vector<float>> & imatrix_mean) {
     int m_last_call = -1;
     if (!imatrix_file.empty()) {
         m_last_call = load_imatrix(imatrix_file, imatrix_dataset, imatrix_data);
+        split_mean_entries(imatrix_data, imatrix_mean);
+        if (!imatrix_mean.empty()) {
+            printf("%s: %d of the entries are first moments\n", __func__, int(imatrix_mean.size()));
+        }
     }
     if (imatrix_data.empty()) {
         return m_last_call;
@@ -446,6 +468,7 @@ int main(int argc, char ** argv) {
     std::unordered_map<ggml_type, float> fudge_factors;
 
     bool hide_imatrix = false;
+    bool mean_rule = false;
 
     std::string analytical_imatrix;
 
@@ -633,6 +656,8 @@ int main(int argc, char ** argv) {
             params.estimate_imatrix = true;
         } else if (strcmp(argv[arg_idx], "--hide-imatrix") == 0) {
             hide_imatrix = true;
+        } else if (strcmp(argv[arg_idx], "--mean-rule") == 0) {
+            mean_rule = true;
         } else if (strcmp(argv[arg_idx], "--include-weights") == 0) {
             if (arg_idx < argc-1) {
                 included_weights.emplace_back(argv[++arg_idx]);
@@ -704,7 +729,15 @@ int main(int argc, char ** argv) {
 
     std::string imatrix_dataset;
     std::unordered_map<std::string, std::vector<float>> imatrix_data;
-    int m_last_call = prepare_imatrix(imatrix_file, imatrix_dataset, included_weights, excluded_weights, imatrix_data);
+    std::unordered_map<std::string, std::vector<float>> imatrix_mean;
+    int m_last_call = prepare_imatrix(imatrix_file, imatrix_dataset, included_weights, excluded_weights, imatrix_data, imatrix_mean);
+    if (mean_rule) {
+        if (imatrix_data.empty() || imatrix_mean.empty()) {
+            fprintf(stderr, "%s: --mean-rule needs an imatrix file with first moments (llama-imatrix --first-moments)\n", __func__);
+            return 1;
+        }
+        params.imatrix_mean = &imatrix_mean;
+    }
     if (!imatrix_data.empty()) {
         params.imatrix = &imatrix_data;
         {
