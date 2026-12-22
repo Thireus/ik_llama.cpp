@@ -243,6 +243,8 @@ target_include_directories(test-quant-scale PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 
 llama_build_and_test(test-quant-zero-sign.cpp)
 
+llama_build_and_test(test-quant-mean-rule.cpp)
+
 # llama_target_and_test(test-opt.cpp) # SLOW
 
 llama_target_and_test(test-model-load-cancel.cpp  LABEL "model")

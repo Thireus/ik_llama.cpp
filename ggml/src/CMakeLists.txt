@@ -174,8 +174,12 @@ if (GGML_OPENMP)
     endif()
 endif()
 
-set (GGML_SOURCES_IQK iqk/iqk_quantize.cpp iqk/iqk_cpu_ops.cpp)
+set (GGML_SOURCES_IQK iqk/iqk_quantize.cpp iqk/iqk_mean_rule.cpp iqk/iqk_cpu_ops.cpp)
 set (GGML_HEADERS_IQK iqk/iqk_config.h iqk/iqk_cpu_ops.h)
+if (NOT MSVC)
+    # the mean-input rule compares sums of products: no fused multiply-add, so the result does not depend on the CPU
+    set_source_files_properties(iqk/iqk_mean_rule.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 if (GGML_IQK_MUL_MAT)
     message(STATUS "Using optimized iqk matrix multiplications")
     add_compile_definitions(GGML_USE_IQK_MULMAT)
