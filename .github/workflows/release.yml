@@ -23,7 +23,10 @@ env:
 jobs:
   macOS-arm64:
     #if: false
-    runs-on: macos-15
+    # Built on an Intel Mac for Apple Silicon: GitHub's Macs are short, the arm64 ones most of
+    # all, and a job that gets none ends "cancelled" after 15 minutes (actions/runner-images#15291).
+    # Every second attempt uses the other Intel image, so a re-run asks another pool of machines.
+    runs-on: ${{ contains(fromJSON('["2","4","6","8","10","12","14","16","18","20"]'), github.run_attempt) && 'macos-15-intel' || 'macos-26-intel' }}
 
     steps:
       - name: Clone
@@ -36,21 +39,22 @@ jobs:
         continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
         with:
-          key: macOS-latest-cmake-arm64
+          key: macOS-latest-cmake-arm64-cross
           evict-old-files: 1d
-
-      - name: Dependencies
-        id: depends
-        continue-on-error: true
-        run: |
-          brew update
-          brew install curl
+          # Homebrew has no bottles for macOS Intel: its ccache builds llvm and rust from source (over 5 h)
+          install: binary
 
       - name: Build
         id: cmake_build
         run: |
           sysctl -a
+          # apple-m2 has the CPU features of the earlier zips (bf16, i8mm): -mcpu=native picked them on
+          # GitHub's virtual arm64 Macs
           cmake -B build \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DGGML_NATIVE=OFF \
+            -DGGML_ARCH_FLAGS=-mcpu=apple-m2 \
             -DCMAKE_BUILD_RPATH="@loader_path" \
             -DLLAMA_FATAL_WARNINGS=OFF \
             -DGGML_METAL_USE_BF16=ON \
@@ -59,6 +63,7 @@ jobs:
             -DGGML_MAX_CONTEXTS=2048 \
             ${{ env.CMAKE_ARGS }}
           cmake --build build --config Release --target llama-quantize -j $(sysctl -n hw.logicalcpu)
+          [ "$(lipo -archs build/bin/llama-quantize)" = arm64 ] || { echo "::error::llama-quantize is not an arm64 binary"; exit 1; }
 
       - name: Determine tag name
         id: tag
@@ -78,7 +83,7 @@ jobs:
 
   macOS-x64:
     #if: false
-    runs-on: macos-15-intel
+    runs-on: ${{ contains(fromJSON('["2","4","6","8","10","12","14","16","18","20"]'), github.run_attempt) && 'macos-15-intel' || 'macos-26-intel' }} # see macOS-arm64
     
     steps:
       - name: Clone
@@ -110,6 +115,7 @@ jobs:
           # Metal is disabled due to intermittent failures with Github runners not having a GPU:
           # https://github.com/ggml-org/llama.cpp/actions/runs/8635935781/job/23674807267#step:5:2313
           cmake -B build \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_RPATH="@loader_path" \
             -DLLAMA_FATAL_WARNINGS=OFF \
             -DGGML_METAL_USE_BF16=ON \
