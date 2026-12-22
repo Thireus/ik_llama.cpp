@@ -696,6 +696,21 @@ llama_token llama_sample_token_greedy_impl(struct llama_sampling * smpl, llama_t
     return result;
 }
 
+llama_token llama_sample_token_greedy_logits_impl(struct llama_sampling * smpl, const float * logits, int32_t n_logits) {
+    GGML_ASSERT(n_logits > 0);
+
+    const int64_t t_start_sample_us = ggml_time_us();
+
+    const float * max_iter = std::max_element(logits, logits + n_logits);
+
+    llama_token result = (llama_token) (max_iter - logits);
+    if (smpl) {
+        smpl->t_sample_us += ggml_time_us() - t_start_sample_us;
+        smpl->n_sample++;
+    }
+    return result;
+}
+
 llama_token llama_sample_token_with_rng_impl(struct llama_sampling * smpl, llama_token_data_array * candidates, std::mt19937 & rng) {
     GGML_ASSERT(smpl);
 
@@ -840,7 +855,7 @@ void llama_sampler_dry_apply(struct llama_sampler_dry* smpl, llama_token_data_ar
     // 'aaa1' are used as restart strings, both could start with 'aaa' when tokenized). The
     // longest matching sequence (if any) is used to limit the maximum repetition length.
     //
-    // Note that in the case case of a short sequence contained in a longer one, this might fail to
+    // Note that in the case of a short sequence contained in a longer one, this might fail to
     // find the smallest value for `rep_limit`. For example, if 'amniotic' and 'ni' are both used as
     // restart sequences, 'ni' will be found first, and since it's shorter it will fail to suppress
     // 'otic'. This is a minor issue since fully contained restart sequences are likely to be rare.
@@ -1096,7 +1111,13 @@ void llama_review_adaptive_p_impl(llama_sampler_adaptive_p * adapt_p_ctx, const 
 llama_token llama_sample_token_adaptive_p_impl(
                   struct llama_sampling * smpl,
                  llama_token_data_array * candidates,
-        struct llama_sampler_adaptive_p * adapt_p_ctx) {
+        struct llama_sampler_adaptive_p * adapt_p_ctx,
+                           std::mt19937 & rng) {
+    if (adapt_p_ctx->cum_orig_prob == 0.f) {
+        LLAMA_LOG_ERROR("%s[%d]: falling back to temperature sampling\n", __func__, __LINE__);
+        return llama_sample_token_with_rng_impl(smpl, candidates, rng);
+    }
+
     GGML_ASSERT(candidates->size > 0);
     const int64_t t_start_sample_us = ggml_time_us();
 
@@ -1121,17 +1142,19 @@ llama_token llama_sample_token_adaptive_p_impl(
     GGML_ASSERT(id < int(ctx->orig_prob.size()));
 
     // update history
-    const float update_prob = ctx->updt_w_cur
-        ? candidates->data[idx].p / ctx->cum_cur_p
-        : ctx->orig_prob[id] / ctx->cum_orig_prob;
+    const float update_prob = (ctx->updt_w_cur ? candidates->data[idx].p
+                                               : ctx->orig_prob[id])
+                              / ctx->cum_orig_prob;
     if (update_prob > 0) {
-        ctx->history.push_back({
-            ctx->decay * ctx->history.back().first + update_prob,   // weighted_sum
-            ctx->decay * ctx->history.back().second + 1.0f });      // total_weight
+        const auto [weighted_sum, total_weight] = ctx->history.back();
+        ctx->history.push_back({ ctx->decay * weighted_sum + update_prob,
+                                 ctx->decay * total_weight + 1.0f });
     }
 
     smpl->t_sample_us += ggml_time_us() - t_start_sample_us;
     smpl->n_sample++;
+
+    // printf("%s[%d]: idx = %zu, id = %d\n", __func__, __LINE__, idx, id);
 
     return id;
 }
@@ -1159,7 +1182,15 @@ void llama_sample_adaptive_p_impl(struct llama_sampling * ctx, llama_token_data_
         candidates->data[i].p = prob;
         cum_sum += prob;
     }
-    adapt_p_ctx->cum_cur_p = cum_sum;
+
+    if (adapt_p_ctx->updt_w_cur) {
+        adapt_p_ctx->cum_orig_prob = cum_sum;
+    }
+
+    if (adapt_p_ctx->cum_orig_prob == 0.f) {
+        LLAMA_LOG_ERROR("%s[%d]: cum_orig_prob=%f is invalid\n", __func__, __LINE__, adapt_p_ctx->cum_orig_prob);
+        return;
+    }
 
     // compute adapted target probability
     const float weighted_sum = adapt_p_ctx->history.back().first;
@@ -1182,6 +1213,10 @@ void llama_sample_adaptive_p_impl(struct llama_sampling * ctx, llama_token_data_
     // unbounded negative logits suppress far-from-target tokens after softmax
     float max_logit = -INFINITY;
     for (size_t i = 0; i < candidates->size; ++i) {
+        if (candidates->data[i].logit <= -999.f) {
+            // probably masked tokens
+            continue;
+        }
         const float dist = std::abs(candidates->data[i].p * fused_width - fused_target);
         const float logit = peak_logit_value - sharpness * dist * dist / (1.0f + dist);
         candidates->data[i].logit = logit;
@@ -1193,17 +1228,19 @@ void llama_sample_adaptive_p_impl(struct llama_sampling * ctx, llama_token_data_
     ctx->t_sample_us += ggml_time_us() - t_start;
 }
 
-void llama_prep_adaptive_p_impl(
-              struct llama_sampling * smpl,
-             llama_token_data_array * candidates,
-    struct llama_sampler_adaptive_p * adapt_p_ctx) {
+void llama_prep_adaptive_p_impl(struct llama_sampling           * smpl,
+                                llama_token_data_array          * candidates,
+                                struct llama_sampler_adaptive_p * adapt_p_ctx) {
+    auto & orig_prob = adapt_p_ctx->orig_prob;
+    orig_prob.resize(candidates->size);
+
     if (adapt_p_ctx->updt_w_cur     // update with current probability, original not needed
         || (adapt_p_ctx->target < 0.0f)) {  // or disabled
         return;
     }
+
     constexpr float kDelta = 30.0f; //16.6f;
     auto t_start = ggml_time_us();
-    auto & orig_prob = adapt_p_ctx->orig_prob;
     if (candidates->size != orig_prob.size() || candidates->sorted) {
         LLAMA_LOG_ERROR("%s: this function must be called before any other sampler has been applied\n", __func__);
         LLAMA_LOG_ERROR("%s: the sampler has been initialized with a vocabulary of %zu, but is being called with %zu candidates\n",
@@ -1221,12 +1258,10 @@ void llama_prep_adaptive_p_impl(
     if (smpl) smpl->t_sample_us += ggml_time_us() - t_start;
 }
 
-struct llama_sampler_adaptive_p * llama_init_adaptive_p_impl(int n_vocab,
-       const float target,
-       const float decay,
-        const bool updt_w_cur,
-    const uint32_t seed) {
-    GGML_ASSERT(n_vocab > 0);
+struct llama_sampler_adaptive_p * llama_init_adaptive_p_impl(const float    target,
+                                                             const float    decay,
+                                                             const bool     updt_w_cur,
+                                                             const uint32_t seed) {
     const float clamped_decay = std::clamp(decay, 0.0f, 0.99f);
     auto result = new llama_sampler_adaptive_p {
         /* .target            = */ target,
@@ -1236,14 +1271,12 @@ struct llama_sampler_adaptive_p * llama_init_adaptive_p_impl(int n_vocab,
         /* .history           = */ {},
         /* .orig_prob         = */ {},
         /* .cum_orig_prob     = */ 1.0f,
-        /* .cum_cur_p         = */ 1.0f,
         /* .max_xform_logit   = */ -INFINITY,
         /* .cum_probs         = */ {},
     };
     result->history.push_back({
         target / (1.0f - clamped_decay),    // weighted_sum
         1.0f / (1.0f - clamped_decay) });   // total_weight
-    result->orig_prob.resize(n_vocab);
     return result;
 }
 

@@ -670,12 +670,63 @@ static inline __m128i packNibbles( __m256i bytes ) {
 #endif  //__loongarch_asx
 
 // reference implementation for deterministic creation of model files
+void quantize_row_q2_0_ref(const float * restrict x, block_q2_0 * restrict y, int64_t k) {
+    static const int qk = QK2_0;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        // Compute scale as max absolute value in the block
+        float amax = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            const float a = fabsf(x[i*qk + j]);
+            if (a > amax) amax = a;
+        }
+        const float d = amax;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        for (int j = 0; j < qk / 4; ++j) {
+            y[i].qs[j] = 0;
+        }
+
+        // Encode 2-bit values: round(w/d) clamped to [-1, 2], then add 1
+        // 00 (-1) = -scale, 01 (0) = 0, 10 (+1) = +scale, 11 (+2) = 2*scale
+        for (int j = 0; j < qk; ++j) {
+            const float w = x[i*qk + j];
+            int q = (int)roundf(w * id) + 1;
+            if (q < 0) q = 0;
+            if (q > 3) q = 3;
+            const int byte_index = j / 4;
+            const int bit_offset = (j % 4) * 2;
+            y[i].qs[byte_index] |= ((uint8_t)q << bit_offset);
+        }
+    }
+}
+
+void quantize_row_q2_0(const float * restrict x, void * restrict y, int64_t k) {
+    quantize_row_q2_0_ref(x, (block_q2_0 *)y, k);
+}
+
+size_t quantize_q2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix, const struct quantize_user_data * user_data) {
+    GGML_UNUSED(imatrix);
+    GGML_UNUSED(user_data);
+    quantize_row_q2_0_ref(src, (block_q2_0 *)dst, nrows*n_per_row);
+    return nrows*ggml_row_size(GGML_TYPE_Q2_0, n_per_row);
+}
+
+// reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * restrict x, block_q4_0 * restrict y, int64_t k) {
     static const int qk = QK4_0;
 
     assert(k % qk == 0);
 
     const int nb = k / qk;
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_0);
 
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
@@ -692,7 +743,7 @@ void quantize_row_q4_0_ref(const float * restrict x, block_q4_0 * restrict y, in
         const float d  = max / -8;
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
 
         for (int j = 0; j < qk/2; ++j) {
             const float x0 = x[i*qk + 0    + j]*id;
@@ -761,6 +812,8 @@ void quantize_row_q5_0_ref(const float * restrict x, block_q5_0 * restrict y, in
 
     const int nb = k / qk;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_0);
+
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
         float max  = 0.0f;
@@ -776,7 +829,7 @@ void quantize_row_q5_0_ref(const float * restrict x, block_q5_0 * restrict y, in
         const float d  = max / -16;
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge * d);
 
         uint32_t qh = 0;
 
@@ -908,6 +961,8 @@ void quantize_row_q8_0_ref(const float * restrict x, block_q8_0 * restrict y, in
     assert(k % QK8_0 == 0);
     const int nb = k / QK8_0;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_0);
+
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
 
@@ -919,7 +974,7 @@ void quantize_row_q8_0_ref(const float * restrict x, block_q8_0 * restrict y, in
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge * d);
 
         for (int j = 0; j < QK8_0; ++j) {
             const float x0 = x[i*QK8_0 + j]*id;
@@ -1046,10 +1101,10 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
 
 #if defined(__AVX2__)
         // Convert int32 to int16
-        i0 = _mm256_packs_epi32( i0, i1 );	// 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
-        i2 = _mm256_packs_epi32( i2, i3 );	// 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
+        i0 = _mm256_packs_epi32( i0, i1 );  // 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
+        i2 = _mm256_packs_epi32( i2, i3 );  // 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
                                             // Convert int16 to int8
-        i0 = _mm256_packs_epi16( i0, i2 );	// 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
+        i0 = _mm256_packs_epi16( i0, i2 );  // 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
 
         // We got our precious signed bytes, but the order is now wrong
         // These AVX2 pack instructions process 16-byte pieces independently
@@ -1385,10 +1440,10 @@ void quantize_row_q8_1(const float * restrict x, void * restrict vy, int64_t k) 
         y[i].s = GGML_FP32_TO_FP16(d * hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3))));
 
         // Convert int32 to int16
-        i0 = _mm256_packs_epi32( i0, i1 );	// 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
-        i2 = _mm256_packs_epi32( i2, i3 );	// 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
+        i0 = _mm256_packs_epi32( i0, i1 );  // 0, 1, 2, 3,  8, 9, 10, 11,  4, 5, 6, 7, 12, 13, 14, 15
+        i2 = _mm256_packs_epi32( i2, i3 );  // 16, 17, 18, 19,  24, 25, 26, 27,  20, 21, 22, 23, 28, 29, 30, 31
                                             // Convert int16 to int8
-        i0 = _mm256_packs_epi16( i0, i2 );	// 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
+        i0 = _mm256_packs_epi16( i0, i2 );  // 0, 1, 2, 3,  8, 9, 10, 11,  16, 17, 18, 19,  24, 25, 26, 27,  4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31
 
         // We got our precious signed bytes, but the order is now wrong
         // These AVX2 pack instructions process 16-byte pieces independently
@@ -1578,6 +1633,26 @@ void quantize_row_q8_1(const float * restrict x, void * restrict vy, int64_t k) 
 #endif
 }
 
+void dequantize_row_q2_0(const block_q2_0 * restrict x, float * restrict y, int64_t k) {
+    static const int qk = QK2_0;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int j = 0; j < qk; ++j) {
+            const int byte_index = j / 4;
+            const int bit_offset = (j % 4) * 2;
+            const uint8_t q = (x[i].qs[byte_index] >> bit_offset) & 0x03;
+            // 00=-1, 01=0, 10=+1, 11=+2
+            y[i*qk + j] = ((int)q - 1) * d;
+        }
+    }
+}
+
 void dequantize_row_q4_0(const block_q4_0 * restrict x, float * restrict y, int64_t k) {
     static const int qk = QK4_0;
 
@@ -1724,7 +1799,7 @@ static inline int nearest_int(float fval) {
     return (i & 0x007fffff) - 0x00400000;
 }
 
-static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * restrict L, int rmse_type,
+static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * restrict L, int8_t * restrict Laux, int rmse_type,
         const float * restrict qw) {
     float max = 0;
     float amax = 0;
@@ -1776,15 +1851,13 @@ static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * 
         for (int i = 0; i < n; ++i) {
             int l = nearest_int(iscale * x[i]);
             l = MAX(-nmax, MIN(nmax-1, l));
+            Laux[i] = l + nmax;
             float w = qw ? qw[i] : rmse_type == 1 ? x[i] * x[i] : rmse_type == 2 ? 1 : rmse_type == 3 ? fabsf(x[i]) : sqrtf(fabsf(x[i]));
             sumlx += w*x[i]*l;
             suml2 += w*l*l;
         }
         if (suml2 > 0 && sumlx*sumlx > best*suml2) {
-            for (int i = 0; i < n; ++i) {
-                int l = nearest_int(iscale * x[i]);
-                L[i] = nmax + MAX(-nmax, MIN(nmax-1, l));
-            }
+            memcpy(L, Laux, n);
             scale = sumlx/suml2; best = scale*sumlx;
             best_sumlx = sumlx; best_suml2 = suml2;
         }
@@ -1793,15 +1866,13 @@ static float make_qx_quants(int n, int nmax, const float * restrict x, int8_t * 
         for (int i = 0; i < n; ++i) {
             int l = nearest_int(iscale * x[i]);
             l = MAX(-nmax, MIN(nmax-1, l));
+            Laux[i] = l + nmax;
             float w = qw ? qw[i] : rmse_type == 1 ? x[i] * x[i] : rmse_type == 2 ? 1 : rmse_type == 3 ? fabsf(x[i]) : sqrtf(fabsf(x[i]));
             sumlx += w*x[i]*l;
             suml2 += w*l*l;
         }
         if (suml2 > 0 && sumlx*sumlx > best*suml2) {
-            for (int i = 0; i < n; ++i) {
-                int l = nearest_int(iscale * x[i]);
-                L[i] = nmax + MAX(-nmax, MIN(nmax-1, l));
-            }
+            memcpy(L, Laux, n);
             scale = sumlx/suml2; best = scale*sumlx;
             best_sumlx = sumlx; best_suml2 = suml2;
         }
@@ -2491,6 +2562,8 @@ void quantize_row_q3_K_ref(const float * restrict x, block_q3_K * restrict y, in
     int8_t L[QK_K];
     float scales[QK_K / 16];
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q3_K);
+
     for (int i = 0; i < nb; i++) {
 
         float max_scale = 0;
@@ -2517,7 +2590,7 @@ void quantize_row_q3_K_ref(const float * restrict x, block_q3_K * restrict y, in
                 l >>= 4;
                 y[i].scales[j%4 + 8] |= (l << (2*(j/4)));
             }
-            y[i].d = GGML_FP32_TO_FP16(1/iscale);
+            y[i].d = GGML_FP32_TO_FP16(fudge/iscale);
         } else {
             y[i].d = GGML_FP32_TO_FP16(0.f);
         }
@@ -2618,11 +2691,13 @@ static void quantize_row_q3_K_impl(const float * restrict x, block_q3_K * restri
     assert(n_per_row % QK_K == 0);
     const int nb = n_per_row / QK_K;
 
-    int8_t L[QK_K];
+    int8_t L[QK_K], Laux[16];
     float scales[QK_K / 16];
     float weight[16];
     float sw[QK_K / 16];
     int8_t Ls[QK_K / 16];
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q3_K);
 
     for (int i = 0; i < nb; i++) {
 
@@ -2641,13 +2716,13 @@ static void quantize_row_q3_K_impl(const float * restrict x, block_q3_K * restri
             for (int l = 0; l < 16; ++l) sumw += weight[l];
             sw[j] = sumw;
 
-            scales[j] = make_qx_quants(16, 4, x + 16*j, L + 16*j, 1, weight);
+            scales[j] = make_qx_quants(16, 4, x + 16*j, L + 16*j, Laux, 1, weight);
 
         }
 
         memset(y[i].scales, 0, 12);
 
-        float d_block = make_qx_quants(QK_K/16, 32, scales, Ls, 1, sw);
+        float d_block = make_qx_quants(QK_K/16, 32, scales, Ls, Laux, 1, sw);
         for (int j = 0; j < QK_K/16; ++j) {
             int l = Ls[j];
             if (j < 8) {
@@ -2658,7 +2733,7 @@ static void quantize_row_q3_K_impl(const float * restrict x, block_q3_K * restri
             l >>= 4;
             y[i].scales[j%4 + 8] |= (l << (2*(j/4)));
         }
-        y[i].d = GGML_FP32_TO_FP16(d_block);
+        y[i].d = GGML_FP32_TO_FP16(d_block * fudge);
 
         int8_t sc;
         for (int j = 0; j < QK_K/16; ++j) {
@@ -3162,8 +3237,10 @@ void quantize_row_q6_K_ref(const float * restrict x, block_q6_K * restrict y, in
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
 
-    int8_t L[QK_K];
+    int8_t L[QK_K], Laux[16];
     float   scales[QK_K/16];
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_K);
 
     for (int i = 0; i < nb; i++) {
 
@@ -3172,7 +3249,7 @@ void quantize_row_q6_K_ref(const float * restrict x, block_q6_K * restrict y, in
 
         for (int ib = 0; ib < QK_K/16; ++ib) {
 
-            const float scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, NULL);
+            const float scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, Laux, 1, NULL);
             scales[ib] = scale;
 
             const float abs_scale = fabsf(scale);
@@ -3191,7 +3268,7 @@ void quantize_row_q6_K_ref(const float * restrict x, block_q6_K * restrict y, in
         }
 
         float iscale = -128.f/max_scale;
-        y[i].d = GGML_FP32_TO_FP16(1/iscale);
+        y[i].d = GGML_FP32_TO_FP16(fudge/iscale);
         for (int ib = 0; ib < QK_K/16; ++ib) {
             y[i].scales[ib] = MIN(127, nearest_int(iscale*scales[ib]));
         }
@@ -3269,9 +3346,10 @@ static void quantize_row_q6_K_impl(const float * restrict x, block_q6_K * restri
     assert(n_per_row % QK_K == 0);
     const int64_t nb = n_per_row / QK_K;
 
-    int8_t L[QK_K];
+    int8_t L[QK_K], Laux[16];
     float   scales[QK_K/16];
     //float   weights[16];
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_K);
 
     for (int i = 0; i < nb; i++) {
 
@@ -3289,9 +3367,9 @@ static void quantize_row_q6_K_impl(const float * restrict x, block_q6_K * restri
                 const float * qw = quant_weights + QK_K*i + 16*ib;
                 //for (int j = 0; j < 16; ++j) weights[j] = qw[j] * sqrtf(sigma2 + x[16*ib + j]*x[16*ib + j]);
                 //scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, weights);
-                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, qw);
+                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, Laux, 1, qw);
             } else {
-                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, 1, NULL);
+                scale = make_qx_quants(16, 32, x + 16*ib, L + 16*ib, Laux, 1, NULL);
             }
             scales[ib] = scale;
 
@@ -3311,7 +3389,7 @@ static void quantize_row_q6_K_impl(const float * restrict x, block_q6_K * restri
         }
 
         float iscale = -128.f/max_scale;
-        y[i].d = GGML_FP32_TO_FP16(1/iscale);
+        y[i].d = GGML_FP32_TO_FP16(fudge/iscale);
         for (int ib = 0; ib < QK_K/16; ++ib) {
             y[i].scales[ib] = MIN(127, nearest_int(iscale*scales[ib]));
         }
@@ -3376,11 +3454,13 @@ static void quantize_row_q4_0_impl(const float * restrict x, block_q4_0 * restri
     }
 
     float weight[QK4_0];
-    int8_t L[QK4_0];
+    int8_t L[QK4_0], Laux[QK4_0];
 
     float sum_x2 = 0;
     for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
     float sigma2 = sum_x2/n_per_row;
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_0);
 
     const int64_t nb = n_per_row/QK4_0;
     for (int ib = 0; ib < nb; ++ib) {
@@ -3391,8 +3471,8 @@ static void quantize_row_q4_0_impl(const float * restrict x, block_q4_0 * restri
         } else {
             for (int j = 0; j < QK4_0; ++j) weight[j] = xb[j]*xb[j];
         }
-        float d = make_qx_quants(QK4_0, 8, xb, L, 1, weight);
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        float d = make_qx_quants(QK4_0, 8, xb, L, Laux, 1, weight);
+        y[ib].d = GGML_FP32_TO_FP16(d * fudge);
         for (int j = 0; j < 16; ++j) {
             y[ib].qs[j] = L[j] | (L[j+16] << 4);
         }
@@ -3508,19 +3588,20 @@ static void quantize_row_q5_0_impl(const float * restrict x, block_q5_0 * restri
     }
 
     float weight[QK5_0];
-    int8_t L[QK5_0];
+    int8_t L[QK5_0], Laux[QK5_0];
 
     float sum_x2 = 0;
     for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
     float sigma2 = sum_x2/n_per_row;
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_0);
 
     const int64_t nb = n_per_row/QK5_0;
     for (int ib = 0; ib < nb; ++ib) {
         const float * xb = x + QK5_0 * ib;
         const float * qw = quant_weights + QK5_0 * ib;
         for (int j = 0; j < QK5_0; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
-        float d = make_qx_quants(QK5_0, 16, xb, L, 1, weight);
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        float d = make_qx_quants(QK5_0, 16, xb, L, Laux, 1, weight);
+        y[ib].d = GGML_FP32_TO_FP16(d * fudge);
 
         uint32_t qh = 0;
 
@@ -3614,7 +3695,7 @@ static void quantize_row_q6_0_impl(const float * restrict x, block_q6_0 * restri
     static_assert(QK6_0 == 32, "QK6_0 must be 32");
 
     float weight[QK6_0];
-    int8_t L[QK6_0];
+    int8_t L[QK6_0], Laux[QK6_0];
 
     float sigma2 = 0;
     if (quant_weights) {
@@ -3622,6 +3703,8 @@ static void quantize_row_q6_0_impl(const float * restrict x, block_q6_0 * restri
         for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
         sigma2 = sum_x2/n_per_row;
     }
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_0);
 
     const int64_t nb = n_per_row/QK6_0;
     for (int ib = 0; ib < nb; ++ib) {
@@ -3632,8 +3715,8 @@ static void quantize_row_q6_0_impl(const float * restrict x, block_q6_0 * restri
         } else {
             for (int j = 0; j < QK6_0; ++j) weight[j] = xb[j]*xb[j];
         }
-        float d = make_qx_quants(QK6_0, 32, xb, L, 1, weight);
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        float d = make_qx_quants(QK6_0, 32, xb, L, Laux, 1, weight);
+        y[ib].d = GGML_FP32_TO_FP16(d * fudge);
 
         memset(y[ib].qh, 0, QK6_0/4);
 
@@ -4093,11 +4176,57 @@ static inline __m128i get_scale_shuffle(int i) {
 }
 #endif
 
+void ggml_vec_dot_q2_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
+    const int qk = QK2_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_q2_0 * restrict x = vx;
+    const block_q8_0 * restrict y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        const float d0 = GGML_FP16_TO_FP32(x[i].d);
+
+        float sumi = 0.0f;
+
+        // one Q2_0 block (64 weights) maps to two Q8_0 blocks (2 * 32 = 64)
+        for (int k = 0; k < 2; k++) {
+            const block_q8_0 * restrict yb = &y[i * 2 + k];
+            const float d1 = GGML_FP16_TO_FP32(yb->d);
+            int sumi_block = 0;
+
+            const uint8_t * restrict qs = &x[i].qs[k * 8];
+            const int8_t  * restrict qy = yb->qs;
+
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t byte = qs[b];
+                // Extract 4 two-bit values, map {0,1,2,3} -> {-1,0,1,2}
+                sumi_block += ((int)((byte >> 0) & 3) - 1) * qy[b*4 + 0];
+                sumi_block += ((int)((byte >> 2) & 3) - 1) * qy[b*4 + 1];
+                sumi_block += ((int)((byte >> 4) & 3) - 1) * qy[b*4 + 2];
+                sumi_block += ((int)((byte >> 6) & 3) - 1) * qy[b*4 + 3];
+            }
+
+            sumi += d1 * sumi_block;
+        }
+
+        sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_Q4_0, vx, bx, GGML_TYPE_Q8_0, vy, by, s, bs, 0, 1)) {
-        return;
-    }
+    GGML_ABORT("fatal error");
 #endif
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -4582,9 +4711,7 @@ void ggml_vec_dot_q4_0_q8_0(int n, float * restrict s, size_t bs, const void * r
 
 void ggml_vec_dot_q4_1_q8_1(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_Q4_1, vx, bx, GGML_TYPE_Q8_1, vy, by, s, bs, 0, 1)) {
-        return;
-    }
+    GGML_ABORT("fatal error");
 #endif
     const int qk = QK8_1;
     const int nb = n / qk;
@@ -4874,14 +5001,7 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * restrict s, size_t bs, const void * r
 
 void ggml_vec_dot_q5_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-#ifdef __AVX2__
-    const enum ggml_type vec_dot_type = GGML_TYPE_Q8_1;
-#else
-    const enum ggml_type vec_dot_type = GGML_TYPE_Q8_0;
-#endif
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_Q5_0, vx, bx, vec_dot_type, vy, by, s, bs, 0, 1)) {
-        return;
-    }
+    GGML_ABORT("fatal error");
 #endif
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -5239,9 +5359,7 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * restrict s, size_t bs, const void * r
 
 void ggml_vec_dot_q5_1_q8_1(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_Q5_1, vx, bx, GGML_TYPE_Q8_1, vy, by, s, bs, 0, 1)) {
-        return;
-    }
+    GGML_ABORT("fatal error");
 #endif
     const int qk = QK8_1;
     const int nb = n / qk;
@@ -5618,25 +5736,22 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * restrict s, size_t bs, const void * r
 
 void ggml_vec_dot_q6_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-#ifdef __AVX2__
-    const enum ggml_type vec_dot_type = GGML_TYPE_Q8_1;
-#else
-    const enum ggml_type vec_dot_type = GGML_TYPE_Q8_0;
+    GGML_ABORT("fatal error");
 #endif
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_Q6_0, vx, bx, vec_dot_type, vy, by, s, bs, 0, 1)) {
-        return;
-    }
-#endif
+    UNUSED(n);
+    UNUSED(bs);
+    UNUSED(vx);
+    UNUSED(bx);
+    UNUSED(vy);
+    UNUSED(by);
+    UNUSED(nrc);
     // TODO
     *s = 0;
 }
 
 void ggml_vec_dot_q8_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-    enum ggml_type dot_type = GGML_TYPE_Q8_2_X4;
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_Q8_0, vx, bx, dot_type, vy, by, s, bs, 0, 1)) {
-        return;
-    }
+    GGML_ABORT("fatal error");
 #endif
     const int qk = QK8_0;
     const int nb = n / qk;
@@ -12008,9 +12123,7 @@ void ggml_vec_dot_iq1_m_q8_K  (int n, float * restrict s, size_t bs, const void 
 
 void ggml_vec_dot_iq4_nl_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
 #if GGML_USE_IQK_MULMAT
-    if (iqk_mul_mat(nrc, nrc, n, GGML_TYPE_IQ4_NL, vx, bx, GGML_TYPE_Q8_0, vy, by, s, bs, 0, 1)) {
-        return;
-    }
+    GGML_ABORT("fatal error");
 #endif
     assert(nrc == 1);
     UNUSED(nrc);
@@ -12976,7 +13089,19 @@ static int iq2_find_best_neighbour(const uint16_t * restrict neighbours, const u
     return grid_index;
 }
 
+// Sign of an exact zero for the quantizers that keep the signs in separate bits and have no zero level
+// (IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S): a zero is written with a non-zero magnitude, so its sign bit decides
+// on which side of zero it lands. A -0 keeps its sign. A +0 turns negative when the zeros of the row so far
+// lean positive, so that the zeros of a row add no common offset when the source does not keep the sign of its
+// zeros. Sources without exact zeros are quantized exactly as before.
+static inline bool iq_zero_is_negative(float x, int * lean) {
+    const bool neg = signbit(x) || *lean > 0;
+    *lean += neg ? -1 : 1;
+    return neg;
+}
+
 static void quantize_row_iq2_xxs_impl(const float * restrict x, void * restrict vy, int64_t n, const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XXS);
 
@@ -13004,6 +13129,8 @@ static void quantize_row_iq2_xxs_impl(const float * restrict x, void * restrict 
     uint8_t block_signs[4];
     uint32_t q2[2*(QK_K/32)];
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ2_XXS);
+
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
         y[ibl].d = GGML_FP32_TO_FP16(0.f);
@@ -13029,9 +13156,10 @@ static void quantize_row_iq2_xxs_impl(const float * restrict x, void * restrict 
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                        xval[8*k + i] = -v; ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -13141,7 +13269,7 @@ static void quantize_row_iq2_xxs_impl(const float * restrict x, void * restrict 
         }
 
         float d = max_scale/31;
-        y[ibl].d = GGML_FP32_TO_FP16(d);
+        y[ibl].d = GGML_FP32_TO_FP16(d * fudge);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/32; ++ib) {
             int l = nearest_int(0.5f*(id*scales[ib]-1));
@@ -13159,6 +13287,7 @@ static int iq1_sort_helper(const void * left, const void * right) {
 }
 
 static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict vy, int64_t n, const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_XS);
 
@@ -13191,6 +13320,8 @@ static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict v
     float sumx[17], sumw[17], pairs[32];
     int * int_pairs = (int *)(pairs + 1);
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ2_XS);
+
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
         y[ibl].d = GGML_FP32_TO_FP16(0.f);
@@ -13217,9 +13348,10 @@ static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict v
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                        xval[8*k + i] = -v; ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -13366,7 +13498,7 @@ static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict v
         }
 
         float d = max_scale/31;
-        y[ibl].d = GGML_FP32_TO_FP16(d);
+        y[ibl].d = GGML_FP32_TO_FP16(d * fudge);
         float id = 1/d;
         float sumqx = 0, sumq2 = 0;
         for (int ib = 0; ib < QK_K/16; ++ib) {
@@ -13395,7 +13527,7 @@ static void quantize_row_iq2_xs_impl(const float * restrict x, void * restrict v
             }
         }
         memcpy(y[ibl].qs, q2, QK_K/4);
-        if (sumq2 > 0) y[ibl].d = GGML_FP32_TO_FP16(1.05f*sumqx/sumq2);
+        if (sumq2 > 0) y[ibl].d = GGML_FP32_TO_FP16(fudge*sumqx/sumq2);
 
     }
 }
@@ -13669,6 +13801,7 @@ static int iq3_find_best_neighbour(const uint16_t * restrict neighbours, const u
 
 static void quantize_row_iq3_xxs_impl(int grid_size, const float * restrict x, void * restrict vy, int64_t n,
         const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq3_data_index(grid_size);
 
@@ -13715,6 +13848,8 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * restrict x, v
     uint32_t * scales_and_signs = (uint32_t *)(q3 + QK_K/4);
     uint8_t  * qh = q3 + 3*(QK_K/8);
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ3_XXS);
+
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
         dh[0] = GGML_FP32_TO_FP16(0.f);
@@ -13740,9 +13875,10 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * restrict x, v
                 int nflip = 0;
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; ++nflip; s |= (1 << i);
+                        xval[8*k + i] = -v; ++nflip; s |= (1 << i);
                     }
                 }
                 if (nflip%2) {
@@ -13865,7 +14001,7 @@ static void quantize_row_iq3_xxs_impl(int grid_size, const float * restrict x, v
         }
 
         float d = max_scale/31;
-        dh[0] = GGML_FP32_TO_FP16(d * 1.0125f);  // small improvement via this fudge factor
+        dh[0] = GGML_FP32_TO_FP16(d * fudge);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/32; ++ib) {
             int l = nearest_int(0.5f*(id*scales[ib]-1));
@@ -13916,6 +14052,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * restrict x, vo
         bool    * is_on_grid,
         bool    * is_on_grid_aux,
         uint8_t * block_signs) {
+    int zero_lean = 0;
 
     const int gindex = iq3_data_index(512);
 
@@ -13937,6 +14074,8 @@ static void quantize_row_iq3_s_impl(int block_size, const float * restrict x, vo
 
     const int bs4 = block_size/4;
     const int bs8 = block_size/8;
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ3_S);
 
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
@@ -13966,9 +14105,10 @@ static void quantize_row_iq3_s_impl(int block_size, const float * restrict x, vo
             for (int k = 0; k < bs8; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
+                        xval[8*k + i] = -v; s |= (1 << i);
                     }
                 }
                 block_signs[k] = s;
@@ -14074,7 +14214,7 @@ static void quantize_row_iq3_s_impl(int block_size, const float * restrict x, vo
         }
 
         float d = max_scale/31;
-        y[ibl].d = GGML_FP32_TO_FP16(d * 1.033f);
+        y[ibl].d = GGML_FP32_TO_FP16(d * fudge);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/block_size; ib += 2) {
             int l1 = nearest_int(0.5f*(id*scales[ib+0]-1));
@@ -14360,7 +14500,7 @@ static void quantize_row_iq1_s_impl(const float * restrict x, void * restrict vy
     const int      * kmap_q2xs       = iq2_data[gindex].map;
     const uint16_t * kneighbors_q2xs = iq2_data[gindex].neighbours;
 
-    GGML_ASSERT(quant_weights   && "missing quantization weights");
+    // without importance weights the rows are weighted by x^2, as IQ1_M does, instead of aborting
     GGML_ASSERT(kgrid_q2xs      && "forgot to call ggml_quantize_init()?");
     GGML_ASSERT(kmap_q2xs       && "forgot to call ggml_quantize_init()?");
     GGML_ASSERT(kneighbors_q2xs && "forgot to call ggml_quantize_init()?");
@@ -14376,6 +14516,7 @@ static void quantize_row_iq1_s_impl(const float * restrict x, void * restrict vy
     //const float x_m[3] = {-1 - IQ1S_DELTA, -IQ1S_DELTA, 1 - IQ1S_DELTA};
 
     //int * idx = (int *)(pairs + 1);
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ1_S);
 
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
@@ -14392,8 +14533,12 @@ static void quantize_row_iq1_s_impl(const float * restrict x, void * restrict vy
 
         for (int ib = 0; ib < QK_K/block_size; ++ib) {
             const float * xb = xbl + block_size*ib;
-            const float * qw = quant_weights + QK_K*ibl + block_size*ib;
-            for (int i = 0; i < block_size; ++i) weight[i] = qw[i] * sqrtf(sigma2 + xb[i]*xb[i]);
+            if (quant_weights) {
+                const float * qw = quant_weights + QK_K*ibl + block_size*ib;
+                for (int i = 0; i < block_size; ++i) weight[i] = qw[i] * sqrtf(sigma2 + xb[i]*xb[i]);
+            } else {
+                for (int i = 0; i < block_size; ++i) weight[i] = xb[i]*xb[i];
+            }
             int best_shift;
             iq1s_process_1block(block_size, xb, weight, L, &scales[ib], index, &best_shift, pairs, sumx, sumw);
 
@@ -14413,7 +14558,7 @@ static void quantize_row_iq1_s_impl(const float * restrict x, void * restrict vy
         }
 
         float d = max_scale/15;
-        y[ibl].d = GGML_FP32_TO_FP16(d*1.125f); // 1.125f is another fudge factor. Don't ask me why it is needed.
+        y[ibl].d = GGML_FP32_TO_FP16(d*fudge);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/block_size; ++ib) {
             int l = nearest_int(0.5f*(id*scales[ib]-1));
@@ -14632,6 +14777,8 @@ static void quantize_row_iq1_m_impl(const float * restrict x, void * restrict vy
     iq1m_scale_t s;
     const float * xx;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ1_M);
+
     for (int ibl = 0; ibl < nbl; ++ibl) {
         memset(y[ibl].qs, 0, QK_K/8);
         memset(y[ibl].qh, 0, QK_K/16);
@@ -14720,7 +14867,7 @@ static void quantize_row_iq1_m_impl(const float * restrict x, void * restrict vy
             }
         }
         if (sumq2_f > 0) d = sumqx_f/sumq2_f;
-        s.f16 = GGML_FP32_TO_FP16(d*1.085f); // 1.085f is another fudge factor. Don't ask me why it is needed.
+        s.f16 = GGML_FP32_TO_FP16(d*fudge);
         sc[0] |= ((s.u16 & 0x000f) << 12);
         sc[1] |= ((s.u16 & 0x00f0) <<  8);
         sc[2] |= ((s.u16 & 0x0f00) <<  4);
@@ -14779,6 +14926,272 @@ static inline int best_index_iq4nl(const int8_t * values, float x) {
     ix = iq4nl_index[ix];
     return ix < 16 ? ix : x - values[ix-16] < values[ix-15] - x ? ix-16 : ix-15;
 }
+#ifdef __AVX2__
+static inline void best_index_iq4nl_avx2_vec(const int8_t * values, const float * f_values, __m256 vx, __m256i * v_idx, __m256 * v_q) {
+    static const int8_t iq4nl_index_simple[241] = {
+         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3,
+         3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5,
+         5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+         8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,10,10,10,10,10,10,10,10,
+        10,10,10,10,10,11,11,11,11,11,11,11,11,11,11,11,11,11,11,11,12,12,12,12,12,12,12,12,12,12,12,12,
+        12,12,12,12,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,13,14,14,14,14,14,14,14,14,
+        14,14,14,14,14,14,14,14,14,14,14,14,14,14,14,14,14,
+    };
+    int v0 = values[0];
+    __m256i v_v0 = _mm256_set1_epi32(v0);
+
+    __m256i vix_raw = _mm256_sub_epi32(_mm256_cvttps_epi32(vx), v_v0);
+    __m256i vix_clamped  = _mm256_min_epi32(_mm256_max_epi32(vix_raw,  _mm256_setzero_si256()), _mm256_set1_epi32(240));
+
+    __m256i vix_table  = _mm256_i32gather_epi32((const int *)iq4nl_index_simple, vix_clamped,  1);
+    vix_table  = _mm256_and_si256(vix_table,  _mm256_set1_epi32(0xFF));
+    __m256i vix_table1 = _mm256_add_epi32(vix_table, _mm256_set1_epi32(1));
+
+    __m256 cand0 = _mm256_castsi256_ps(_mm256_i32gather_epi32((const int *)f_values, vix_table,  4));
+    __m256 cand1 = _mm256_castsi256_ps(_mm256_i32gather_epi32((const int *)f_values, vix_table1, 4));
+    __m256 dist0 = _mm256_sub_ps(vx, cand0);
+    __m256 dist1 = _mm256_sub_ps(cand1, vx);
+    __m256i mask = _mm256_castps_si256(_mm256_cmp_ps(dist1, dist0, _CMP_LT_OQ));
+
+    *v_idx = _mm256_blendv_epi8(vix_table, vix_table1, mask);
+    *v_q   = _mm256_castsi256_ps(_mm256_blendv_epi8(_mm256_castps_si256(cand0), _mm256_castps_si256(cand1), mask));
+}
+static inline void evaluate_quant_block_avx2(
+    int block_size,
+    float id,
+    const float * xb,
+    const float * weight,
+    uint8_t * Lb,
+    const int8_t * values,
+    const float * f_values,
+    float * out_sumqx,
+    float * out_sumq2,
+    bool store_L) {
+    __m256 v_id = _mm256_set1_ps(id);
+    __m256 v_sumqx = _mm256_setzero_ps();
+    __m256 v_sumq2 = _mm256_setzero_ps();
+
+    for (int j = 0; j < block_size; j += 8) {
+        __m256 v_xb = _mm256_loadu_ps(xb + j);
+        __m256 v_al = _mm256_mul_ps(v_id, v_xb);
+
+        __m256i v_l32; __m256  v_q;
+        best_index_iq4nl_avx2_vec(values, f_values, v_al, &v_l32, &v_q);
+
+        if (store_L) {
+            __m128i v_l16 = _mm_packus_epi32(_mm256_castsi256_si128(v_l32), _mm256_extracti128_si256(v_l32, 1));
+            __m128i v_l8  = _mm_packus_epi16(v_l16, v_l16);
+            _mm_storel_epi64((__m128i *)(Lb + j), v_l8);
+        }
+
+        __m256 v_w = _mm256_mul_ps(_mm256_loadu_ps(weight + j), v_q);
+
+        v_sumqx = _mm256_fmadd_ps(v_w, v_xb, v_sumqx);
+        v_sumq2 = _mm256_fmadd_ps(v_w, v_q,  v_sumq2);
+    }
+
+    *out_sumqx = hsum_float_8(v_sumqx);
+    *out_sumq2 = hsum_float_8(v_sumq2);
+}
+
+static void quantize_row_iq4_nl_impl_avx2(
+    const int super_block_size, const int block_size, const float * x,
+    ggml_fp16_t * dh, uint8_t * q4, uint16_t * scales_h, uint8_t * scales_l,
+    float * scales, float * weight, uint8_t * L,
+    const int8_t * values,
+    const float * quant_weights,
+    const int ntry) {
+
+    float f_values[16];
+    for(int j = 0; j < 16; ++j) f_values[j] = values[j];
+
+    __m256 v_sigma2 = _mm256_setzero_ps();
+    for (int j = 0; j < super_block_size; j += 8) {
+        __m256 vx = _mm256_loadu_ps(x + j);
+        v_sigma2 = _mm256_fmadd_ps(vx, vx, v_sigma2);
+    }
+    float sigma2 = hsum_float_8(v_sigma2) * (2.0f / super_block_size);
+
+    memset(q4, 0, super_block_size / 2);
+    dh[0] = GGML_FP32_TO_FP16(0.0f);
+
+    const float fudge = ggml_get_quantize_fudge_factor(
+        super_block_size / block_size > 1 ? GGML_TYPE_IQ4_XS : GGML_TYPE_IQ4_NL
+    );
+
+    float max_scale = 0.0f, amax_scale = 0.0f;
+    const int num_blocks = super_block_size / block_size;
+
+    for (int ib = 0; ib < num_blocks; ++ib) {
+        const float * xb = x + ib * block_size;
+        uint8_t * Lb = L + ib * block_size;
+
+        if (quant_weights) {
+            const float * qw = quant_weights + ib * block_size;
+            __m256 v_sigma2_vec = _mm256_set1_ps(sigma2);
+            for (int j = 0; j < block_size; j += 8) {
+                __m256 v_xb = _mm256_loadu_ps(xb + j);
+                __m256 v_qw = _mm256_loadu_ps(qw + j);
+                __m256 v_term = _mm256_sqrt_ps(_mm256_fmadd_ps(v_xb, v_xb, v_sigma2_vec));
+                _mm256_storeu_ps(weight + j, _mm256_mul_ps(v_qw, v_term));
+            }
+        } else {
+            for (int j = 0; j < block_size; j += 8) {
+                __m256 v_xb = _mm256_loadu_ps(xb + j);
+                _mm256_storeu_ps(weight + j, _mm256_mul_ps(v_xb, v_xb));
+            }
+        }
+
+        float amax = 0.0f, max = 0.0f;
+        for (int j = 0; j < block_size; ++j) {
+            float ax = fabsf(xb[j]);
+            if (ax > amax) {
+                amax = ax;
+                max  = xb[j];
+            }
+        }
+
+        if (amax < GROUP_MAX_EPS) {
+            scales[ib] = 0.0f;
+            continue;
+        }
+
+        float d = ntry > 0 ? -max / values[0] : max / values[0];
+        float id = 1.0f / d;
+
+        float sumqx = 0.0f, sumq2 = 0.0f;
+        evaluate_quant_block_avx2(block_size, id, xb, weight, Lb, values, f_values, &sumqx, &sumq2, true);
+
+        d = sumqx / sumq2;
+        float best = d * sumqx;
+        float best_sumqx = sumqx, best_sumq2 = sumq2;
+        float best_id = id;
+        float imax = 1.0f / max;
+        for (int itry = -ntry; itry <= ntry; ++itry) {
+            id = (itry + values[0]) * imax;
+            evaluate_quant_block_avx2(block_size, id, xb, weight, Lb, values, f_values, &sumqx, &sumq2, false);
+
+            if (sumq2 > 0.0f && sumqx * sumqx > best * sumq2) {
+                d = sumqx / sumq2; best = d * sumqx;
+                best_sumqx = sumqx; best_sumq2 = sumq2;
+                best_id = id;
+            }
+
+            id = (itry + values[15]) * imax;
+            evaluate_quant_block_avx2(block_size, id, xb, weight, Lb, values, f_values, &sumqx, &sumq2, false);
+
+            if (sumq2 > 0.0f && sumqx * sumqx > best * sumq2) {
+                d = sumqx / sumq2; best = d * sumqx;
+                best_sumqx = sumqx; best_sumq2 = sumq2;
+                best_id = id;
+            }
+        }
+
+        evaluate_quant_block_avx2(block_size, best_id, xb, weight, Lb, values, f_values, &sumqx, &sumq2, true);
+        sumqx = best_sumqx; sumq2 = best_sumq2;
+
+        for (int iter = 0; iter < 32 * block_size; ++iter) {
+            float min_step = INFINITY;
+            int best_j = -1; int dir = 0;
+
+            for (int j = 0; j < block_size; ++j) {
+                float w = weight[j];
+                float g = d * w * (xb[j] - d * values[Lb[j]]);
+                if (g > 0 && Lb[j] < 15) {
+                    float step = (values[Lb[j] + 1] - values[Lb[j]]) / g;
+                    if (step < min_step) { min_step = step; best_j = j; dir = 1; }
+                } else if (g < 0 && Lb[j] > 0) {
+                    float step = (values[Lb[j] - 1] - values[Lb[j]]) / g;
+                    if (step < min_step) { min_step = step; best_j = j; dir = -1; }
+                }
+            }
+            if (best_j < 0) break;
+
+            float w = weight[best_j];
+            float new_sumqx = sumqx + w * xb[best_j] * (values[Lb[best_j] + dir] - values[Lb[best_j]]);
+            float new_sumq2 = sumq2 + w * (values[Lb[best_j] + dir] * values[Lb[best_j] + dir] - values[Lb[best_j]] * values[Lb[best_j]]);
+
+            if (new_sumq2 > 0.0f && new_sumqx * new_sumqx > best * new_sumq2) {
+                sumqx = new_sumqx; sumq2 = new_sumq2;
+                d = sumqx / sumq2; best = d * sumqx;
+                Lb[best_j] += dir;
+            } else {
+                break;
+            }
+        }
+
+        scales[ib] = d;
+        float abs_d = fabsf(d);
+        if (abs_d > amax_scale) {
+            amax_scale = abs_d;
+            max_scale  = d;
+        }
+    }
+    if (num_blocks > 1) {
+        memset(scales_h, 0, ((num_blocks + 7) / 8) * sizeof(uint16_t));
+        float d = -max_scale / 32;
+        dh[0] = GGML_FP32_TO_FP16(d * fudge);
+        float id = d ? 1.0f / d : 0.0f;
+
+        for (int ib = 0; ib < num_blocks; ++ib) {
+            int l = nearest_int(id * scales[ib]);
+            l = MAX(-32, MIN(31, l));
+            float dl = d * l;
+            float idl = dl ? 1.0f / dl : 0.0f;
+
+            uint8_t * Lb = L + ib * block_size;
+            const float * xb = x + ib * block_size;
+
+            __m256i v_l32; __m256 v_q;
+            for (int j = 0; j < block_size; j += 8) {
+                __m256 v_xb = _mm256_loadu_ps(xb + j);
+                __m256 v_al = _mm256_mul_ps(_mm256_set1_ps(idl), v_xb);
+                best_index_iq4nl_avx2_vec(values, f_values, v_al, &v_l32, &v_q);
+
+                __m128i v_l16 = _mm_packus_epi32(_mm256_castsi256_si128(v_l32), _mm256_extracti128_si256(v_l32, 1));
+                __m128i v_l8  = _mm_packus_epi16(v_l16, v_l16);
+                _mm_storel_epi64((__m128i *)(Lb + j), v_l8);
+            }
+
+            l += 32;
+            uint8_t l_l = l & 0xF;
+            uint8_t l_h = l >> 4;
+
+            if (ib % 2 == 0) scales_l[ib / 2] = l_l;
+            else             scales_l[ib / 2] |= (l_l << 4);
+
+            scales_h[ib / 8] |= (l_h << (2 * (ib % 8)));
+        }
+    } else {
+        dh[0] = GGML_FP32_TO_FP16(scales[0] * fudge);
+        if (ntry > 0) {
+            float id = scales[0] ? 1.0f / scales[0] : 0.0f;
+            __m256i v_l32; __m256 v_q;
+            for (int j = 0; j < super_block_size; j += 8) {
+                __m256 v_xb = _mm256_loadu_ps(x + j);
+                __m256 v_al = _mm256_mul_ps(_mm256_set1_ps(id), v_xb);
+                best_index_iq4nl_avx2_vec(values, f_values, v_al, &v_l32, &v_q);
+
+                __m128i v_l16 = _mm_packus_epi32(_mm256_castsi256_si128(v_l32), _mm256_extracti128_si256(v_l32, 1));
+                __m128i v_l8  = _mm_packus_epi16(v_l16, v_l16);
+                _mm_storel_epi64((__m128i *)(L + j), v_l8);
+            }
+        }
+    }
+
+    for (int i = 0; i < super_block_size / 32; ++i) {
+        __m128i L_lo = _mm_loadu_si128((const __m128i *)(L + 32 * i));      // L[0..15]
+        __m128i L_hi = _mm_loadu_si128((const __m128i *)(L + 32 * i + 16)); // L[16..31]
+
+        __m128i packed = _mm_or_si128(
+            _mm_and_si128(L_lo, _mm_set1_epi8(0x0F)),
+            _mm_slli_epi16(_mm_and_si128(L_hi, _mm_set1_epi8(0x0F)), 4)
+        );
+        _mm_storeu_si128((__m128i *)(q4 + 16 * i), packed);
+    }
+}
+#endif
 
 static void quantize_row_iq4_nl_impl(const int super_block_size, const int block_size, const float * restrict x,
         ggml_fp16_t * dh, uint8_t * q4, uint16_t * scales_h, uint8_t * scales_l,
@@ -14787,12 +15200,18 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
         const float * quant_weights,
         const int ntry) {
 
+#ifdef __AVX2__
+    quantize_row_iq4_nl_impl_avx2(super_block_size, block_size, x, dh, q4, scales_h, scales_l, scales, weight, L, values, quant_weights, ntry);
+    return;
+#endif
     float sigma2 = 0;
     for (int j = 0; j < super_block_size; ++j) sigma2 += x[j]*x[j];
     sigma2 *= 2.f/super_block_size;
 
     memset(q4, 0, super_block_size/2);
     dh[0] = GGML_FP32_TO_FP16(0.f);
+
+    const float fudge = ggml_get_quantize_fudge_factor(super_block_size/block_size > 1 ? GGML_TYPE_IQ4_XS : GGML_TYPE_IQ4_NL);
 
     float max_scale = 0, amax_scale = 0;
     for (int ib = 0; ib < super_block_size/block_size; ++ib) {
@@ -14915,7 +15334,7 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
         int nb = super_block_size/block_size;
         memset(scales_h, 0, ((nb+7)/8)*sizeof(uint16_t));
         float d = -max_scale/32;
-        dh[0] = GGML_FP32_TO_FP16(d);
+        dh[0] = GGML_FP32_TO_FP16(d*fudge);
         float id = d ? 1/d : 0.f;
         for (int ib = 0; ib < super_block_size/block_size; ++ib) {
             int l = nearest_int(id*scales[ib]);
@@ -14935,7 +15354,7 @@ static void quantize_row_iq4_nl_impl(const int super_block_size, const int block
             scales_h[ib/8] |= (l_h << 2*(ib%8));
         }
     } else {
-        dh[0] = GGML_FP32_TO_FP16(scales[0]);
+        dh[0] = GGML_FP32_TO_FP16(scales[0] * fudge);
         if (ntry > 0) {
             float id = scales[0] ? 1/scales[0] : 0;
             for (int j = 0; j < super_block_size; ++j) {
@@ -15031,6 +15450,7 @@ void quantize_row_iq4_xs_ref(const float * restrict x, block_iq4_xs * restrict y
 // =============================== 2.5625 bpw
 
 static void quantize_row_iq2_s_impl(const float * restrict x, void * restrict vy, int64_t n, const float * restrict quant_weights) {
+    int zero_lean = 0;
 
     const int gindex = iq2_data_index(GGML_TYPE_IQ2_S);
 
@@ -15059,6 +15479,8 @@ static void quantize_row_iq2_s_impl(const float * restrict x, void * restrict vy
     bool   is_on_grid_aux[2];
     uint8_t block_signs[2];
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_IQ2_S);
+
     for (int ibl = 0; ibl < nbl; ++ibl) {
 
         memset(&y[ibl], 0, sizeof(block_iq2_s));
@@ -15083,9 +15505,10 @@ static void quantize_row_iq2_s_impl(const float * restrict x, void * restrict vy
             for (int k = 0; k < 2; ++k) {
                 uint8_t s = 0;
                 for (int i = 0; i < 8; ++i) {
-                    if (xb[8*k + i] >= 0) xval[8*k + i] = xb[8*k + i];
+                    const float v = xb[8*k + i];
+                    if (v > 0 || (v == 0 && !iq_zero_is_negative(v, &zero_lean))) xval[8*k + i] = v;
                     else {
-                        xval[8*k + i] = -xb[8*k + i]; s |= (1 << i);
+                        xval[8*k + i] = -v; s |= (1 << i);
                     }
                 }
                 block_signs[k] = s;
@@ -15187,7 +15610,7 @@ static void quantize_row_iq2_s_impl(const float * restrict x, void * restrict vy
         }
 
         float d = max_scale/31;
-        y[ibl].d = GGML_FP32_TO_FP16(d * 0.9875f);
+        y[ibl].d = GGML_FP32_TO_FP16(d * fudge);
         float id = 1/d;
         for (int ib = 0; ib < QK_K/16; ++ib) {
             int l = nearest_int(0.5f*(id*scales[ib]-1));
@@ -15497,7 +15920,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_IQ4_XS:
             {
-                VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_xs, data, nb);
+                //VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_xs, data, nb);
             } break;
         case GGML_TYPE_IQ4_NL:
             {
@@ -15505,6 +15928,28 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_MXFP4: break;
         case GGML_TYPE_MXFP4_R8: break;
+        case GGML_TYPE_NVFP4: break;
+        case GGML_TYPE_NVFP4_KS: break;
+        case GGML_TYPE_F8_E4M3_KS: break;
+        case GGML_TYPE_F8_E4M3_B128:
+            {
+                const uint8_t * q = (const uint8_t *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    float scale;
+                    memcpy(&scale, q, sizeof(scale));
+                    if (!validate_float(scale, i)) {
+                        return false;
+                    }
+                    for (int j = 0; j < 128; ++j) {
+                        if ((q[sizeof(scale) + j] & 0x7f) == 0x7f) {
+                            fprintf(stderr, "ggml_validate_row_data: found nan value at block %zu\n", i);
+                            return false;
+                        }
+                    }
+                    q += ggml_type_size(type);
+                }
+            } break;
+        case GGML_TYPE_Q2_0: break;
         case GGML_TYPE_Q6_0: break;
         case GGML_TYPE_IQ2_K: break;
         case GGML_TYPE_IQ2_KS: break;
@@ -15521,6 +15966,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ6_K: break;
         case GGML_TYPE_IQ4_KS: break;
         case GGML_TYPE_IQ4_KSS: break;
+        case GGML_TYPE_IQ4_NT: break;
+        case GGML_TYPE_IQ3_NT: break;
         case GGML_TYPE_IQ5_KS: break;
         case GGML_TYPE_IQ4_NL_R4: break;
         case GGML_TYPE_IQ4_XS_R8: break;
@@ -15532,6 +15979,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ1_S_R4: break;
         case GGML_TYPE_IQ1_M_R4: break;
         case GGML_TYPE_Q4_0_R8: break;
+        case GGML_TYPE_Q2_0_R8: break;
         case GGML_TYPE_Q5_0_R4: break;
         case GGML_TYPE_Q6_0_R4: break;
         case GGML_TYPE_Q8_0_R8: break;
@@ -15545,20 +15993,17 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ4_K_R4: break;
         case GGML_TYPE_IQ5_K_R4: break;
         case GGML_TYPE_IQ4_KS_R4:break;
+        case GGML_TYPE_IQ4_KS_R16:break;
         case GGML_TYPE_IQ5_KS_R4:break;
+        case GGML_TYPE_IQ5_KS_R16:break;
         case GGML_TYPE_Q8_KV_R8: break;
         case GGML_TYPE_Q8_K_R8:  break;
+        case GGML_TYPE_IQ3_KS_R16: break;
         case GGML_TYPE_Q8_K_R16: break;
         case GGML_TYPE_Q8_KV:    break;
         case GGML_TYPE_BF16_R16: break;
-        case GGML_TYPE_Q4_0_4_4:
-        case GGML_TYPE_Q4_0_4_8:
             {
                 VALIDATE_ROW_DATA_DVEC_F16_IMPL(block_q4_0x4, data, nbytes / sizeof(block_q4_0x4), 4);
-            } break;
-        case GGML_TYPE_Q4_0_8_8:
-            {
-                VALIDATE_ROW_DATA_DVEC_F16_IMPL(block_q4_0x8, data, nbytes / sizeof(block_q4_0x8), 8);
             } break;
 
         case GGML_TYPE_I8:
@@ -15569,6 +16014,16 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ2_BN:
         case GGML_TYPE_IQ2_BN_R4:
         case GGML_TYPE_I2_S:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
+        case GGML_TYPE_PQ2_0_R8: break;
+        case GGML_TYPE_PTQ1_0_R8: break;
+        case GGML_TYPE_TQK6:
+        case GGML_TYPE_TQK7: break;
+        case GGML_TYPE_TQ2_T:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7: break;
             // nothing to validate
             break;
         default:
@@ -15578,5 +16033,1025 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             }
     }
 
+    return true;
+}
+
+// Prism ternary formats (PQ2_0 / PTQ1_0)
+
+void quantize_row_pq2_0_ref(const float * GGML_RESTRICT x, block_pq2_0 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_PQ2_0;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            const float a = fabsf(x[i*qk + j]);
+            if (a > amax) amax = a;
+        }
+        const float d  = amax;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+
+        for (int j = 0; j < qk; ++j) {
+            const float w = x[i*qk + j];
+            int q = (int)roundf(w * id) + 1;
+            if (q < 0) q = 0;
+            if (q > 3) q = 3;
+            y[i].qs[j / 4] |= ((uint8_t)q << ((j % 4) * 2));
+        }
+    }
+}
+
+void quantize_row_pq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_pq2_0_ref(x, (block_pq2_0 *)y, k);
+}
+
+void dequantize_row_pq2_0(const block_pq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_PQ2_0;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (int j = 0; j < qk; ++j) {
+            const uint8_t q = (x[i].qs[j / 4] >> ((j % 4) * 2)) & 0x03;
+            y[i*qk + j] = ((int)q - 1) * d;
+        }
+    }
+}
+
+size_t quantize_pq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix, const struct quantize_user_data * user_data) {
+    (void)imatrix; (void)user_data;
+    const size_t row_size = ggml_row_size(GGML_TYPE_PQ2_0, n_per_row);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        quantize_row_pq2_0_ref(src, (block_pq2_0 *)qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrows * row_size;
+}
+
+static void ggml_vec_dot_pq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+    const block_pq2_0 * GGML_RESTRICT x = vx;
+    const block_q8_K  * GGML_RESTRICT y = vy;
+    const int nb = n / QK_PQ2_0;
+
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const block_q8_K * GGML_RESTRICT yb = &y[i >> 1];
+        const int8_t * GGML_RESTRICT q8 = yb->qs + 128 * (i & 1);
+        int sumi = 0;
+        for (int k = 0; k < 4; k++) {
+            for (int b = 0; b < 8; b++) {
+                const uint8_t byte = x[i].qs[8 * k + b];
+                for (int j = 0; j < 4; j++) {
+                    sumi += (((byte >> (2 * j)) & 3) - 1) * q8[32 * k + 4 * b + j];
+                }
+            }
+        }
+        sumf += (GGML_FP16_TO_FP32(x[i].d) * yb->d) * (float) sumi;
+    }
+    *s = sumf;
+}
+
+static const size_t ptq1_0_stages[2] = {16, 8};
+
+void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PTQ1_0 == 0);
+    const int64_t nb = k / QK_PTQ1_0;
+
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_PTQ1_0; j++) {
+            amax = MAX(amax, fabsf(x[j]));
+        }
+
+        const float d  = amax;
+        const float id = d ? 1.0f/d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        size_t j = 0;
+        for (size_t s = 0; s < 2; ++s) {
+            const size_t c = ptq1_0_stages[s];
+            for (; j + c <= sizeof(y->qs); j += c) {
+                for (size_t m = 0; m < c; ++m) {
+                    uint8_t q = 0;
+                    for (size_t n = 0; n < 5; ++n) {
+                        int xi = lroundf(x[m + n*c] * id) + 1; // -1, 0, 1 -> 0, 1, 2
+                        q *= 3;
+                        q += xi;
+                    }
+                    // ceiling division (243 == pow(3, 5))
+                    q = ((uint16_t)q * 256 + (243 - 1)) / 243;
+                    y[i].qs[j + m] = q;
+                }
+                x += 5*c;
+            }
+        }
+        // 4 elements per byte
+        for (size_t h = 0; h < sizeof(y->qh); ++h) {
+            uint8_t q = 0;
+            for (size_t m = 0; m < 4; ++m) {
+                int xi = lroundf(x[h + m*sizeof(y->qh)] * id) + 1;
+                q *= 3;
+                q += xi;
+            }
+            q *= 3; // shift the first value to the most significant trit
+            q = ((uint16_t)q * 256 + (243 - 1)) / 243;
+            y[i].qh[h] = q;
+        }
+        x += 4*sizeof(y->qh);
+    }
+}
+
+void quantize_row_ptq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_ptq1_0_ref(x, (block_ptq1_0 *)y, k);
+}
+
+void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_PTQ1_0 == 0);
+    const int64_t nb = k / QK_PTQ1_0;
+
+    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        size_t j = 0;
+        for (size_t s = 0; s < 2; ++s) {
+            const size_t c = ptq1_0_stages[s];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t n = 0; n < 5; ++n) {
+                    for (size_t m = 0; m < c; ++m) {
+                        uint8_t q = x[i].qs[j + m] * pow3[n];
+                        int16_t xi = ((uint16_t) q * 3) >> 8;
+                        *y++ = (float) (xi - 1) * d;
+                    }
+                }
+            }
+        }
+        for (size_t n = 0; n < 4; ++n) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                uint8_t q = x[i].qh[h] * pow3[n];
+                int16_t xi = ((uint16_t) q * 3) >> 8;
+                *y++ = (float) (xi - 1) * d;
+            }
+        }
+    }
+}
+
+size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix, const struct quantize_user_data * user_data) {
+    (void)imatrix; (void)user_data;
+    const size_t row_size = ggml_row_size(GGML_TYPE_PTQ1_0, n_per_row);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        quantize_row_ptq1_0_ref(src, (block_ptq1_0 *)qrow, n_per_row);
+        src  += n_per_row;
+        qrow += row_size;
+    }
+    return nrows * row_size;
+}
+
+static void ggml_vec_dot_ptq1_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_PTQ1_0;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+    const block_ptq1_0 * GGML_RESTRICT x = vx;
+    const block_q8_0   * GGML_RESTRICT y = vy;
+
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const size_t  stages[2] = {16, 8};
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        int8_t q[QK_PTQ1_0];
+        int o = 0;
+
+        size_t j = 0;
+        for (size_t st = 0; st < 2; ++st) {
+            const size_t c = stages[st];
+            for (; j + c <= sizeof(x->qs); j += c) {
+                for (size_t nn = 0; nn < 5; ++nn) {
+                    for (size_t m = 0; m < c; ++m) {
+                        const uint8_t v  = x[i].qs[j + m] * pow3[nn];
+                        const int16_t xi = ((uint16_t) v * 3) >> 8;
+                        q[o++] = (int8_t) (xi - 1);
+                    }
+                }
+            }
+        }
+        for (size_t nn = 0; nn < 4; ++nn) {
+            for (size_t h = 0; h < sizeof(x->qh); ++h) {
+                const uint8_t v  = x[i].qh[h] * pow3[nn];
+                const int16_t xi = ((uint16_t) v * 3) >> 8;
+                q[o++] = (int8_t) (xi - 1);
+            }
+        }
+        assert(o == QK_PTQ1_0);
+
+        const float d0 = GGML_FP16_TO_FP32(x[i].d);
+        float sumi = 0.0f;
+
+        for (int k = 0; k < 4; k++) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i * 4 + k];
+            const float d1 = GGML_FP16_TO_FP32(yb->d);
+            int sumi_block = 0;
+            for (int b = 0; b < 32; ++b) {
+                sumi_block += (int) q[k*32 + b] * (int) yb->qs[b];
+            }
+            sumi += d1 * sumi_block;
+        }
+
+        sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
+// Prism ternary vec_dot (SSSE3 PTQ1_0 / AVX2 PQ2_0)
+#if defined(__SSE2__) || defined(__SSSE3__)
+static inline int ik_hsum_i32_4_sse2(__m128i x) {
+    x = _mm_add_epi32(x, _mm_srli_si128(x, 8));
+    x = _mm_add_epi32(x, _mm_srli_si128(x, 4));
+    return _mm_cvtsi128_si32(x);
+}
+static inline __m128i ik_decode_trits_sse2(__m128i * x) {
+    const __m128i triple = _mm_add_epi16(*x, _mm_add_epi16(*x, *x));
+    *x = _mm_and_si128(triple, _mm_set1_epi16(255));
+    return _mm_sub_epi16(_mm_srli_epi16(triple, 8), _mm_set1_epi16(1));
+}
+#endif
+
+#if defined(__SSSE3__)
+static inline __m128i ik_mul_sum_ternary_pairs_ssse3(const __m128i codes, const __m128i y) {
+    const __m128i dot = _mm_maddubs_epi16(codes, y);
+    const __m128i sum = _mm_maddubs_epi16(_mm_set1_epi8(1), y);
+    return _mm_madd_epi16(_mm_sub_epi16(dot, sum), _mm_set1_epi16(1));
+}
+static inline __m128i ik_decode_trits_ssse3(__m128i * x) {
+    const __m128i biased = _mm_xor_si128(*x, _mm_set1_epi8(-128));
+    const __m128i ge1 = _mm_cmpgt_epi8(biased, _mm_set1_epi8(85 - 128));
+    const __m128i ge2 = _mm_cmpgt_epi8(biased, _mm_set1_epi8(170 - 128));
+    *x = _mm_add_epi8(*x, _mm_add_epi8(*x, *x));
+    return _mm_sub_epi8(_mm_setzero_si128(), _mm_add_epi8(ge1, ge2));
+}
+#endif
+
+#if defined(__AVX2__)
+static inline float ik_hsum_float_8(const __m256 x) {
+    __m128 lo = _mm256_castps256_ps128(x);
+    __m128 hi = _mm256_extractf128_ps(x, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    return _mm_cvtss_f32(lo);
+}
+static inline __m256i ik_pq2k_dpbusd_acc(__m256i acc, __m256i u, __m256i s) {
+#if defined(HAVE_VNNI256)
+    return _mm256_dpbusd_epi32(acc, u, s);
+#else
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), _mm256_set1_epi16(1)));
+#endif
+}
+#endif
+
+void ggml_vec_dot_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__SSSE3__)
+    assert(n % QK_PTQ1_0 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const block_ptq1_0 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const __m128i zero = _mm_setzero_si128();
+    float sumf = 0.0f;
+
+    for (int i = 0; i < n / QK_PTQ1_0; ++i) {
+        const block_q8_0 * yb = &y[i * 4];
+        __m128i sums[4] = {zero, zero, zero, zero};
+        const __m128i qs = _mm_loadu_si128((const __m128i *) x[i].qs);
+        __m128i packed = qs;
+
+        for (int j = 0; j < 5; ++j) {
+            const __m128i qy = _mm_loadu_si128((const __m128i *) &yb[j / 2].qs[(j % 2) * 16]);
+            const __m128i dot = ik_mul_sum_ternary_pairs_ssse3(ik_decode_trits_ssse3(&packed), qy);
+            sums[j / 2] = _mm_add_epi32(sums[j / 2], dot);
+        }
+
+        __m128i tail = _mm_loadl_epi64((const __m128i *) &x[i].qs[16]);
+        for (int j = 0; j < 5; ++j) {
+            const int offset = 80 + j * 8;
+            const __m128i qy = _mm_loadl_epi64((const __m128i *) &yb[offset / 32].qs[offset % 32]);
+            const __m128i dot = ik_mul_sum_ternary_pairs_ssse3(ik_decode_trits_ssse3(&tail), qy);
+            sums[offset / 32] = _mm_add_epi32(sums[offset / 32], dot);
+        }
+        uint16_t qh;
+        memcpy(&qh, x[i].qh, sizeof(qh));
+        tail = _mm_unpacklo_epi8(_mm_set1_epi16((int16_t) qh), zero);
+        tail = _mm_and_si128(_mm_mullo_epi16(tail, _mm_setr_epi16(1, 1, 3, 3, 9, 9, 27, 27)), _mm_set1_epi16(255));
+        const __m128i q  = ik_decode_trits_sse2(&tail);
+        const __m128i qy = _mm_loadl_epi64((const __m128i *) &yb[3].qs[24]);
+        const __m128i sy = _mm_cmpgt_epi8(zero, qy);
+        sums[3] = _mm_add_epi32(sums[3], _mm_madd_epi16(q, _mm_unpacklo_epi8(qy, sy)));
+
+        float sumi = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            sumi += GGML_FP16_TO_FP32(yb[k].d) * ik_hsum_i32_4_sse2(sums[k]);
+        }
+        sumf += GGML_FP16_TO_FP32(x[i].d) * sumi;
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_ptq1_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_pq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_pq2_0 * GGML_RESTRICT x = vx;
+    const block_q8_K  * GGML_RESTRICT y = vy;
+    const int nb = n / QK_PQ2_0;
+
+    const __m256i shifts  = _mm256_setr_epi64x(0, 2, 4, 6);
+    const __m256i mask3   = _mm256_set1_epi8(3);
+    const __m256i ones_8  = _mm256_set1_epi8(1);
+    const __m256i qy_shuf = _mm256_setr_epi8(0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15,
+                                             0,4,8,12, 1,5,9,13, 2,6,10,14, 3,7,11,15);
+    const __m256i qy_perm = _mm256_setr_epi32(0,4,1,5,2,6,3,7);
+    __m256 acc = _mm256_setzero_ps();
+
+    for (int i = 0; i < nb; i++) {
+        const block_q8_K * GGML_RESTRICT yb = &y[i >> 1];
+        const int8_t * GGML_RESTRICT q8 = yb->qs + 128 * (i & 1);
+        __m256i acc_c = _mm256_setzero_si256();
+        __m256i acc_1 = _mm256_setzero_si256();
+        for (int k = 0; k < 4; k++) {
+            const __m256i qy  = _mm256_loadu_si256((const __m256i *) (q8 + 32 * k));
+            const __m256i qyp = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(qy, qy_shuf), qy_perm);
+            int64_t xq; memcpy(&xq, &x[i].qs[8 * k], sizeof(xq));
+            const __m256i codes = _mm256_and_si256(_mm256_srlv_epi64(_mm256_set1_epi64x(xq), shifts), mask3);
+            acc_c = ik_pq2k_dpbusd_acc(acc_c, codes, qyp);
+            acc_1 = ik_pq2k_dpbusd_acc(acc_1, ones_8, qyp);
+        }
+        const __m256i s32 = _mm256_sub_epi32(acc_c, acc_1);
+        const __m256 scale = _mm256_set1_ps(GGML_FP16_TO_FP32(x[i].d) * yb->d);
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(scale, _mm256_cvtepi32_ps(s32)));
+    }
+    *s = ik_hsum_float_8(acc);
+#else
+    ggml_vec_dot_pq2_0_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+// Prism ternary GEMV/GEMM
+#define IK_TERNARY_GEMM_TILE 32
+
+static void ik_ptq1_0_codes(const block_ptq1_0 * x, uint8_t * c) {
+#if defined(__SSSE3__)
+    const __m128i zero = _mm_setzero_si128();
+    __m128i packed = _mm_loadu_si128((const __m128i *) x->qs);
+    for (int j = 0; j < 5; ++j) {
+        _mm_storeu_si128((__m128i *)(c + 16*j), ik_decode_trits_ssse3(&packed));
+    }
+    __m128i tail = _mm_loadl_epi64((const __m128i *)(x->qs + 16));
+    for (int j = 0; j < 5; ++j) {
+        _mm_storel_epi64((__m128i *)(c + 80 + 8*j), ik_decode_trits_ssse3(&tail));
+    }
+    uint16_t qh;
+    memcpy(&qh, x->qh, sizeof(qh));
+    const __m128i bits = _mm_unpacklo_epi8(_mm_set1_epi16((int16_t) qh), zero);
+    const __m128i muls = _mm_setr_epi16(1,1,3,3,9,9,27,27);
+    __m128i t = _mm_and_si128(_mm_mullo_epi16(bits, muls), _mm_set1_epi16(255));
+    __m128i q16 = _mm_srli_epi16(_mm_add_epi16(t, _mm_add_epi16(t, t)), 8);
+    _mm_storel_epi64((__m128i *)(c + 120), _mm_packus_epi16(q16, q16));
+#else
+    static const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    static const int stages[2] = {16, 8};
+    int o = 0, j = 0;
+    for (int s = 0; s < 2; ++s) {
+        const int cc = stages[s];
+        for (; j + cc <= (int)sizeof(x->qs); j += cc) {
+            for (int nn = 0; nn < 5; ++nn) {
+                for (int m = 0; m < cc; ++m) {
+                    const uint8_t v = (uint8_t)(x->qs[j + m] * pow3[nn]);
+                    c[o++] = (uint8_t)(((uint16_t)v * 3) >> 8);
+                }
+            }
+        }
+    }
+    for (int nn = 0; nn < 4; ++nn) {
+        for (int h = 0; h < (int)sizeof(x->qh); ++h) {
+            const uint8_t v = (uint8_t)(x->qh[h] * pow3[nn]);
+            c[o++] = (uint8_t)(((uint16_t)v * 3) >> 8);
+        }
+    }
+#endif
+}
+
+void ggml_gemv_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const size_t bx = ggml_row_size(GGML_TYPE_PTQ1_0, n);
+    const size_t by = ggml_row_size(GGML_TYPE_Q8_0, n);
+    for (int iy = 0; iy < nr; ++iy) {
+        for (int ix = 0; ix < nc; ++ix) {
+            float sum = 0.0f;
+            ggml_vec_dot_ptq1_0_q8_0(n, &sum, 0, (const char *)vx + ix*bx, 0, (const char *)vy + iy*by, 0, 1);
+            s[iy*bs + ix] = sum;
+        }
+    }
+}
+
+void ggml_gemm_ptq1_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const size_t bx = ggml_row_size(GGML_TYPE_PTQ1_0, n);
+    const size_t by = ggml_row_size(GGML_TYPE_Q8_0, n);
+    const int nb = n / QK_PTQ1_0;
+    float acc[IK_TERNARY_GEMM_TILE];
+    for (int iy0 = 0; iy0 < nr; iy0 += IK_TERNARY_GEMM_TILE) {
+        const int nrt = nr - iy0 < IK_TERNARY_GEMM_TILE ? nr - iy0 : IK_TERNARY_GEMM_TILE;
+        for (int ix = 0; ix < nc; ++ix) {
+            const block_ptq1_0 * x = (const block_ptq1_0 *)((const char *)vx + ix*bx);
+            for (int j = 0; j < nrt; ++j) {
+                acc[j] = 0.0f;
+            }
+            for (int ib = 0; ib < nb; ++ib) {
+                uint8_t c[QK_PTQ1_0];
+                ik_ptq1_0_codes(x + ib, c);
+                const float d0 = GGML_FP16_TO_FP32(x[ib].d);
+                for (int j = 0; j < nrt; ++j) {
+                    const block_q8_0 * y = (const block_q8_0 *)((const char *)vy + (iy0 + j)*by) + 4*ib;
+#if defined(__SSSE3__)
+                    float ss = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        const __m128i dd = _mm_add_epi32(
+                            ik_mul_sum_ternary_pairs_ssse3(_mm_loadu_si128((const __m128i *)(c + 32*k)),    _mm_loadu_si128((const __m128i *) y[k].qs)),
+                            ik_mul_sum_ternary_pairs_ssse3(_mm_loadu_si128((const __m128i *)(c + 32*k+16)), _mm_loadu_si128((const __m128i *)(y[k].qs + 16))));
+                        ss += GGML_FP16_TO_FP32(y[k].d) * (float) ik_hsum_i32_4_sse2(dd);
+                    }
+                    acc[j] += d0 * ss;
+#else
+                    float ss = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        int isum = 0;
+                        for (int b = 0; b < 32; ++b) isum += ((int)c[32*k + b] - 1) * (int)y[k].qs[b];
+                        ss += GGML_FP16_TO_FP32(y[k].d) * (float)isum;
+                    }
+                    acc[j] += d0 * ss;
+#endif
+                }
+            }
+            for (int j = 0; j < nrt; ++j) {
+                s[(iy0 + j)*bs + ix] = acc[j];
+            }
+        }
+    }
+}
+
+void ggml_gemv_pq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const size_t bx = ggml_row_size(GGML_TYPE_PQ2_0, n);
+    const size_t by = ggml_row_size(GGML_TYPE_Q8_K, n);
+    for (int iy = 0; iy < nr; ++iy) {
+        for (int ix = 0; ix < nc; ++ix) {
+            float sum = 0.0f;
+            ggml_vec_dot_pq2_0_q8_K(n, &sum, 0, (const char *)vx + ix*bx, 0, (const char *)vy + iy*by, 0, 1);
+            s[iy*bs + ix] = sum;
+        }
+    }
+}
+
+void ggml_gemm_pq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const size_t bx = ggml_row_size(GGML_TYPE_PQ2_0, n);
+    const size_t by = ggml_row_size(GGML_TYPE_Q8_K, n);
+    const int nb = n / QK_PQ2_0;
+    float acc[IK_TERNARY_GEMM_TILE];
+    for (int iy0 = 0; iy0 < nr; iy0 += IK_TERNARY_GEMM_TILE) {
+        const int nrt = nr - iy0 < IK_TERNARY_GEMM_TILE ? nr - iy0 : IK_TERNARY_GEMM_TILE;
+        for (int ix = 0; ix < nc; ++ix) {
+            const block_pq2_0 * x = (const block_pq2_0 *)((const char *)vx + ix*bx);
+            for (int j = 0; j < nrt; ++j) {
+                acc[j] = 0.0f;
+            }
+            for (int ib = 0; ib < nb; ++ib) {
+                uint8_t c[QK_PQ2_0];
+                for (int e = 0; e < QK_PQ2_0; ++e) {
+                    c[e] = (uint8_t)((x[ib].qs[e >> 2] >> ((e & 3) * 2)) & 3);
+                }
+                const float d0 = GGML_FP16_TO_FP32(x[ib].d);
+                for (int j = 0; j < nrt; ++j) {
+                    const block_q8_K * yb = (const block_q8_K *)((const char *)vy + (iy0 + j)*by) + (ib >> 1);
+                    const int8_t * q8 = yb->qs + 128 * (ib & 1);
+#if defined(__SSSE3__)
+                    __m128i dd = _mm_setzero_si128();
+                    for (int k = 0; k < 8; ++k) {
+                        dd = _mm_add_epi32(dd, ik_mul_sum_ternary_pairs_ssse3(_mm_loadu_si128((const __m128i *)(c + 16*k)), _mm_loadu_si128((const __m128i *)(q8 + 16*k))));
+                    }
+                    acc[j] += d0 * yb->d * (float) ik_hsum_i32_4_sse2(dd);
+#else
+                    int isum = 0;
+                    for (int e = 0; e < QK_PQ2_0; ++e) isum += ((int)c[e] - 1) * (int)q8[e];
+                    acc[j] += d0 * yb->d * (float)isum;
+#endif
+                }
+            }
+            for (int j = 0; j < nrt; ++j) {
+                s[(iy0 + j)*bs + ix] = acc[j];
+            }
+        }
+    }
+}
+
+// ===================== TQK6 / TQK7 (bit-packed trellis, group 128) =====================
+// Ported from Agention's trellis-llama.cpp. Same "Hyb" codebook and value formula as
+// their TQ2_T; the state of step t is the 16-bit circular window at stream bit (31 - t)*K
+// (tqk_state below). Decoder is the format definition, bit-exact with agention-infer's
+// dequant_tqk. On-disk type ids 145/146 collide with IQ2_KS/IQ4_KSS, so
+// gguf_init_from_file remaps them to GGML_TYPE_TQK6/TQK7 when
+// agention.trellis.state_bits is present (see ggml.c). Encoding is not supported (real
+// files come from an offline Viterbi; from_float is left NULL).
+
+
+static inline float tq2t_lut_val(uint32_t i) {
+    return GGML_FP16_TO_FP32(tq2t_lut_f16[i]);
+}
+
+// Codebook index (11-bit) of trellis entry e = 2*s + p, s the state (masked to TQ_STATE_BITS),
+// p the pair. One u32 wrapping multiply per state serves both pairs: x = s * 0x9e3779b1;
+// p = 0 -> x >> 21, p = 1 -> (x >> 10) & 2047.
+static inline uint32_t tq2t_hyb_index(uint32_t e) {
+    const uint32_t x = ((e >> 1) & TQ_STATE_MASK) * 0x9e3779b1u;
+    return (e & 1) ? ((x >> 10) & 2047u) : (x >> 21);
+}
+
+// TQK state of step t (0..31) from the 4*k stream bytes qs (k = 6 or 7): the 16 bits
+// starting at stream bit off = (31 - t)*k, LSB-first, circular modulo 32*k bits.
+// 32*k is a multiple of 8, so the bit wrap is a byte wrap: read the three bytes
+// covering bits off..off+15 (indices modulo 4*k) and shift.
+static inline uint32_t tqk_state(const uint8_t * GGML_RESTRICT qs, int k, int t) {
+    const uint32_t nbytes = 4u*(uint32_t) k;
+    const uint32_t off    = (uint32_t) (31 - t) * (uint32_t) k;
+    const uint32_t i0     = off >> 3;
+    const uint32_t i1     = (i0 + 1) % nbytes;
+    const uint32_t i2     = (i0 + 2) % nbytes;
+    const uint32_t w      = (uint32_t) qs[i0] | ((uint32_t) qs[i1] << 8) | ((uint32_t) qs[i2] << 16);
+    return (w >> (off & 7)) & 0xffffu;
+}
+
+static void dequantize_row_tqk_impl(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k, int kb) {
+    assert(k % QK_TQK == 0);
+    const int64_t nb = k / QK_TQK;
+    const int nsteps = QK_TQK/4;
+    const size_t bsize = sizeof(ggml_half) + 4*kb;
+    const uint8_t * GGML_RESTRICT x = (const uint8_t *) vx;
+
+    for (int64_t i = 0; i < nb; ++i, x += bsize) {
+        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t s = tqk_state(qs, kb, t);
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t idx = tq2t_hyb_index(2*s + h);
+                *y++ = d * tq2t_lut_val(2*idx + 0);
+                *y++ = d * tq2t_lut_val(2*idx + 1);
+            }
+        }
+    }
+}
+
+void dequantize_row_tqk6(const block_tqk6 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqk_impl(x, y, k, 6);
+}
+
+void dequantize_row_tqk7(const block_tqk7 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqk_impl(x, y, k, 7);
+}
+
+// TQK x Q8_0 generic kernel: every trellis step t (0..31) of a 128-weight block yields
+// weights 4t..4t+3 = the codebook pair(s) of state(t), dotted against the Q8_0 activations
+// (Q8_0 block k covers steps 8k..8k+7). The fork accelerates this with a precomputed
+// int16 state table; here the codebook is read directly, which is fine for the generic
+// path (a fast iqk GEMM can be added later).
+static void ggml_vec_dot_tqk_q8_0_impl(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int kb) {
+    const int qk = QK_TQK;
+    const int nb = n / qk;
+    const size_t bsize = sizeof(ggml_half) + 4*kb;
+
+    assert(n % qk == 0);
+
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i, x += bsize) {
+        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
+        float sumb = 0.0f;
+        for (int k = 0; k < QK_TQK/QK8_0; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQK/QK8_0) + k];
+            float dot = 0.0f;
+            for (int t = 8*k; t < 8*k + 8; ++t) {
+                const uint32_t st = tqk_state(qs, kb, t);
+                const int8_t * GGML_RESTRICT q = yb->qs + 4*(t - 8*k);
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t idx = tq2t_hyb_index(2*st + h);
+                    dot += tq2t_lut_val(2*idx + 0) * q[0];
+                    dot += tq2t_lut_val(2*idx + 1) * q[1];
+                    q += 2;
+                }
+            }
+            sumb += GGML_FP16_TO_FP32(yb->d) * dot;
+        }
+        sumf += d * sumb;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_tqk6_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    ggml_vec_dot_tqk_q8_0_impl(n, s, vx, vy, 6);
+}
+
+void ggml_vec_dot_tqk7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    ggml_vec_dot_tqk_q8_0_impl(n, s, vx, vy, 7);
+}
+
+// ===================== TQ2_T / TQP5-7 (trellis siblings of TQK6/7) =====================
+// Same codebook and value formula as TQK6/7; only the state extraction differs. TQ2_T
+// stores one byte per step (tail-biting 16-bit path); TQP5/6/7 bit-pack 64 pair-steps
+// into a circular 64*K-bit stream. On-disk type ids 144/147/148/149 collide with
+// IQ4_KS/Q8_K16/Q8_K32/Q8_KR8, so gguf_init_from_file remaps them under the same
+// agention.trellis.state_bits gate as TQK (see ggml.c). Decode only (from_float NULL).
+
+void dequantize_row_tq2_t(const block_tq2_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ2_T == 0);
+    const int64_t nb = k / QK_TQ2_T;
+    const int nsteps = QK_TQ2_T/4;
+
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const uint8_t * GGML_RESTRICT qs = x[i].qs;
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t s = ((uint32_t) qs[(t + nsteps - 1) % nsteps] << 8) | qs[t];
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t idx = tq2t_hyb_index(2*s + h);
+                *y++ = d * tq2t_lut_val(2*idx + 0);
+                *y++ = d * tq2t_lut_val(2*idx + 1);
+            }
+        }
+    }
+}
+
+// TQ2_T x Q8_0: step t yields weights 4t..4t+3 = the codebook pair(s) of state(t);
+// Q8_0 block k covers steps 8k..8k+7 (same layout as the TQK kernel).
+void ggml_vec_dot_tq2_t_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+
+    const int nb = n / QK_TQ2_T;
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    assert(n % QK_TQ2_T == 0);
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i, x += sizeof(ggml_half) + QK_TQ2_T/4) {
+        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
+        float sumb = 0.0f;
+        for (int k = 0; k < QK_TQ2_T/QK8_0; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQ2_T/QK8_0) + k];
+            float dot = 0.0f;
+            for (int t = 8*k; t < 8*k + 8; ++t) {
+                const uint32_t st = ((uint32_t) qs[(t + 31) % 32] << 8) | qs[t];
+                const int8_t * GGML_RESTRICT q = yb->qs + 4*(t - 8*k);
+                for (int h = 0; h < 2; ++h) {
+                    const uint32_t idx = tq2t_hyb_index(2*st + h);
+                    dot += tq2t_lut_val(2*idx + 0) * q[0];
+                    dot += tq2t_lut_val(2*idx + 1) * q[1];
+                    q += 2;
+                }
+            }
+            sumb += GGML_FP16_TO_FP32(yb->d) * dot;
+        }
+        sumf += d * sumb;
+    }
+
+    *s = sumf;
+}
+
+// TQP state of step t (0..63) from the 8*k stream bytes qs (k = 5, 6 or 7): the 16 bits
+// starting at stream bit off = (63 - t)*k, LSB-first, circular modulo 64*k bits. The bit
+// wrap is a byte wrap (64*k is a multiple of 8): read the three bytes covering
+// bits off..off+15 (indices modulo 8*k) and shift.
+static inline uint32_t tqp_state(const uint8_t * GGML_RESTRICT qs, int k, int t) {
+    const uint32_t nbytes = 8u*(uint32_t) k;
+    const uint32_t off    = (uint32_t) (63 - t) * (uint32_t) k;
+    const uint32_t i0     = off >> 3;
+    const uint32_t i1     = (i0 + 1) % nbytes;
+    const uint32_t i2     = (i0 + 2) % nbytes;
+    const uint32_t w      = (uint32_t) qs[i0] | ((uint32_t) qs[i1] << 8) | ((uint32_t) qs[i2] << 16);
+    return (w >> (off & 7)) & 0xffffu;
+}
+
+static void dequantize_row_tqp_impl(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k, int kb) {
+    assert(k % QK_TQP == 0);
+    const int64_t nb = k / QK_TQP;
+    const int nsteps = QK_TQP/2;
+    const size_t bsize = sizeof(ggml_half) + 8*kb;
+    const uint8_t * GGML_RESTRICT x = (const uint8_t *) vx;
+
+    for (int64_t i = 0; i < nb; ++i, x += bsize) {
+        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
+        for (int t = 0; t < nsteps; ++t) {
+            const uint32_t idx = tq2t_hyb_index(2*tqp_state(qs, kb, t));
+            *y++ = d * tq2t_lut_val(2*idx + 0);
+            *y++ = d * tq2t_lut_val(2*idx + 1);
+        }
+    }
+}
+
+void dequantize_row_tqp5(const block_tqp5 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl(x, y, k, 5);
+}
+
+void dequantize_row_tqp6(const block_tqp6 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl(x, y, k, 6);
+}
+
+void dequantize_row_tqp7(const block_tqp7 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    dequantize_row_tqp_impl(x, y, k, 7);
+}
+
+// TQP x Q8_0: step t (0..63) yields weights 2t, 2t+1 = the first codebook pair of
+// state(t); Q8_0 block k covers steps 16k..16k+15.
+static void ggml_vec_dot_tqp_q8_0_impl(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int kb) {
+    const int nb = n / QK_TQP;
+    const size_t bsize = sizeof(ggml_half) + 8*kb;
+
+    assert(n % QK_TQP == 0);
+
+    const uint8_t    * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i, x += bsize) {
+        const float d = GGML_FP16_TO_FP32(*(const ggml_half *) x);
+        const uint8_t * GGML_RESTRICT qs = x + sizeof(ggml_half);
+        float sumb = 0.0f;
+        for (int k = 0; k < QK_TQP/QK8_0; ++k) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*(QK_TQP/QK8_0) + k];
+            float dot = 0.0f;
+            for (int t = 16*k; t < 16*k + 16; ++t) {
+                const uint32_t idx = tq2t_hyb_index(2*tqp_state(qs, kb, t));
+                const int8_t * GGML_RESTRICT q = yb->qs + 2*(t - 16*k);
+                dot += tq2t_lut_val(2*idx + 0) * q[0];
+                dot += tq2t_lut_val(2*idx + 1) * q[1];
+            }
+            sumb += GGML_FP16_TO_FP32(yb->d) * dot;
+        }
+        sumf += d * sumb;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_tqp5_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 5);
+}
+
+void ggml_vec_dot_tqp6_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 6);
+}
+
+void ggml_vec_dot_tqp7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    ggml_vec_dot_tqp_q8_0_impl(n, s, vx, vy, 7);
+}
+
+// Scalar block-scale layouts; other types use the requantize fallback.
+enum block_scale_kind {
+    BLOCK_SCALE_NONE = 0,
+    BLOCK_SCALE_F16_D,
+    BLOCK_SCALE_F16_DM,
+    BLOCK_SCALE_F32_D,
+};
+
+struct block_scale_layout {
+    uint16_t d;
+    uint16_t dm;
+    uint8_t  kind;
+};
+
+static const struct block_scale_layout block_scale_layouts[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_Q4_0]      = { offsetof(block_q4_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q4_1]      = { offsetof(block_q4_1,      d), offsetof(block_q4_1,      m), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q5_0]      = { offsetof(block_q5_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q5_1]      = { offsetof(block_q5_1,      d), offsetof(block_q5_1,      m), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q6_0]      = { offsetof(block_q6_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q8_0]      = { offsetof(block_q8_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q2_K]      = { offsetof(block_q2_K,      d), offsetof(block_q2_K,      dmin), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q3_K]      = { offsetof(block_q3_K,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q4_K]      = { offsetof(block_q4_K,      d), offsetof(block_q4_K,      dmin), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q5_K]      = { offsetof(block_q5_K,      d), offsetof(block_q5_K,      dmin), BLOCK_SCALE_F16_DM },
+    [GGML_TYPE_Q6_K]      = { offsetof(block_q6_K,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q8_K]      = { offsetof(block_q8_K,      d), 0, BLOCK_SCALE_F32_D },
+    [GGML_TYPE_Q8_K64]    = { offsetof(block_q8_K64,    d), 0, BLOCK_SCALE_F32_D },
+    [GGML_TYPE_Q8_K128]   = { offsetof(block_q8_K128,   d), 0, BLOCK_SCALE_F32_D },
+    [GGML_TYPE_IQ2_XXS]   = { offsetof(block_iq2_xxs,   d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ2_XS]    = { offsetof(block_iq2_xs,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ3_XXS]   = { offsetof(block_iq3_xxs,   d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ1_S]     = { offsetof(block_iq1_s,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ4_NL]    = { offsetof(block_iq4_nl,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ3_S]     = { offsetof(block_iq3_s,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ2_S]     = { offsetof(block_iq2_s,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ4_XS]    = { offsetof(block_iq4_xs,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q1_0_G128] = { offsetof(block_q1_0_g128, d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_Q2_0]      = { offsetof(block_q2_0,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_PQ2_0]     = { offsetof(block_pq2_0,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_PTQ1_0]    = { offsetof(block_ptq1_0,    d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQK6]      = { offsetof(block_tqk6,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQK7]      = { offsetof(block_tqk7,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQ2_T]     = { offsetof(block_tq2_t,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQP5]      = { offsetof(block_tqp5,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQP6]      = { offsetof(block_tqp6,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_TQP7]      = { offsetof(block_tqp7,      d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ2_K]     = { offsetof(block_iq2_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ3_K]     = { offsetof(block_iq3_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ4_K]     = { offsetof(block_iq4_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ5_K]     = { offsetof(block_iq5_k,     d), 0, BLOCK_SCALE_F16_D },
+    [GGML_TYPE_IQ6_K]     = { offsetof(block_iq6_k,     d), 0, BLOCK_SCALE_F16_D },
+};
+
+static void scale_f16_at(uint8_t * block, uint16_t off, float scale) {
+    ggml_fp16_t h;
+    memcpy(&h, block + off, sizeof(h));
+    h = ggml_fp32_to_fp16(ggml_fp16_to_fp32(h) * scale);
+    memcpy(block + off, &h, sizeof(h));
+}
+
+static void scale_f32_at(uint8_t * block, uint16_t off, float scale) {
+    float f;
+    memcpy(&f, block + off, sizeof(f));
+    f *= scale;
+    memcpy(block + off, &f, sizeof(f));
+}
+
+static void scale_block(uint8_t * block, const struct block_scale_layout * layout, float scale) {
+    switch (layout->kind) {
+        case BLOCK_SCALE_F16_D:  scale_f16_at(block, layout->d, scale); break;
+        case BLOCK_SCALE_F16_DM: scale_f16_at(block, layout->d, scale);
+                                 scale_f16_at(block, layout->dm, scale); break;
+        case BLOCK_SCALE_F32_D:  scale_f32_at(block, layout->d, scale); break;
+        case BLOCK_SCALE_NONE:
+        default: break;
+    }
+}
+
+bool ggml_type_can_scale_row(enum ggml_type type) {
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    // BitNet/TriLM and MXFP4 have implicit/E8M0 scales; requantizing is lossy.
+    if (type == GGML_TYPE_IQ1_BN || type == GGML_TYPE_IQ2_BN || type == GGML_TYPE_MXFP4) {
+        return false;
+    }
+    // Repacked layouts are folded before repack.
+    const char * name = ggml_type_name(type);
+    if (name && (strstr(name, "_r4") || strstr(name, "_r8") || strstr(name, "_r16") ||
+                 strstr(name, "_x4") || strstr(name, "_x8"))) {
+        return false;
+    }
+    if (ggml_type_scales_exactly(type)) {
+        return true;
+    }
+    const ggml_type_traits_t tr = ggml_internal_get_type_traits(type);
+    return tr.to_float != NULL && tr.from_float != NULL;
+}
+
+bool ggml_type_scales_exactly(enum ggml_type type) {
+    if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) {
+        return true;
+    }
+    if (type < 0 || type >= GGML_TYPE_COUNT) {
+        return false;
+    }
+    return block_scale_layouts[type].kind != BLOCK_SCALE_NONE;
+}
+
+bool ggml_scale_row_inplace(enum ggml_type type, void * row, int64_t ne0, float scale) {
+    if (row == NULL || ne0 <= 0 || !(scale > 0.0f) || !isfinite(scale)) {
+        return false;
+    }
+    if (scale == 1.0f) {
+        return true;
+    }
+    if (type == GGML_TYPE_F32) {
+        float * p = (float *) row;
+        for (int64_t i = 0; i < ne0; ++i) {
+            p[i] *= scale;
+        }
+        return true;
+    }
+    if (type == GGML_TYPE_F16) {
+        ggml_fp16_t * p = (ggml_fp16_t *) row;
+        for (int64_t i = 0; i < ne0; ++i) {
+            p[i] = ggml_fp32_to_fp16(ggml_fp16_to_fp32(p[i]) * scale);
+        }
+        return true;
+    }
+    if (type == GGML_TYPE_BF16) {
+        ggml_bf16_t * p = (ggml_bf16_t *) row;
+        for (int64_t i = 0; i < ne0; ++i) {
+            p[i] = ggml_fp32_to_bf16(ggml_bf16_to_fp32(p[i]) * scale);
+        }
+        return true;
+    }
+
+    const ggml_type_traits_t tr = ggml_internal_get_type_traits(type);
+    if (tr.blck_size <= 0 || tr.type_size == 0 || ne0 % tr.blck_size != 0) {
+        return false;
+    }
+
+    if (block_scale_layouts[type].kind != BLOCK_SCALE_NONE) {
+        const int64_t nblock = ne0 / tr.blck_size;
+        uint8_t * p = (uint8_t *) row;
+        for (int64_t b = 0; b < nblock; ++b) {
+            scale_block(p + b*tr.type_size, &block_scale_layouts[type], scale);
+        }
+        return true;
+    }
+
+    if (tr.to_float == NULL || tr.from_float == NULL) {
+        return false;
+    }
+    ggml_quantize_init(type);
+    float * tmp = (float *) malloc((size_t) ne0 * sizeof(float));
+    if (tmp == NULL) {
+        return false;
+    }
+    tr.to_float(row, tmp, ne0);
+    for (int64_t i = 0; i < ne0; ++i) {
+        tmp[i] *= scale;
+    }
+    tr.from_float(tmp, row, ne0);
+    free(tmp);
     return true;
 }

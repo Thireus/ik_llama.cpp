@@ -174,6 +174,15 @@ static const char * hotswap_unsupported_reason(const llama_model & model, const 
         // llm_scale_gate_inp_s scales this tensor in place at load time
         return "it was scaled in place at load time (llm_scale_gate_inp_s)";
     }
+    if (model.arch == LLM_ARCH_DORY &&
+        (n.find(".attn_qk_scale.")   != std::string::npos ||
+         n.find(".attn_gate_scale.") != std::string::npos ||
+         n.find(".residual_alpha.")  != std::string::npos ||
+         n.find("output_scale.")     != std::string::npos)) {
+        // llm_fold_dory_scales folded the constant nGPT rescales into these at
+        // load time; raw file bytes would be unscaled and wrong
+        return "the constant nGPT rescale was folded into it at load time (llm_fold_dory_scales)";
+    }
     if (model.arch == LLM_ARCH_BITNET && n.size() > 6 && n.compare(n.size() - 6, 6, ".scale") == 0) {
         // the scalar was copied into the paired weight's op_params at load
         // time and the graph reads it from there
@@ -292,6 +301,12 @@ static void populate_moe_siblings(const char * name, tensor_reload_source & src)
 // ------------------------------------------------------------------
 // Snapshot helper
 // ------------------------------------------------------------------
+static void reload_fp8_input_scale(ggml_tensor * tensor, const tensor_reload_source & src, bool fp8_w8a8) {
+    const bool is_fp8 = tensor->type == GGML_TYPE_F8_E4M3_KS || tensor->type == GGML_TYPE_F8_E4M3_B128;
+    const bool restore = src.original_type == tensor->type && (is_fp8 || tensor->type == GGML_TYPE_NVFP4_KS);
+    ggml_set_input_scale(tensor, restore ? src.original_input_scale : is_fp8 && fp8_w8a8 ? -1.0f : 0.0f);
+}
+
 static void snapshot_tensor_source(struct ggml_tensor * tensor,
                                    tensor_reload_source & src)
 {
@@ -301,6 +316,7 @@ static void snapshot_tensor_source(struct ggml_tensor * tensor,
     src.original_data   = tensor->data;
     src.original_nbytes = ggml_nbytes(tensor);
     src.original_type   = tensor->type;
+    src.original_input_scale = ggml_get_input_scale(tensor);
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         src.original_ne[i] = tensor->ne[i];
         src.original_nb[i] = tensor->nb[i];
@@ -331,7 +347,7 @@ static void snapshot_tensor_source(struct ggml_tensor * tensor,
 // ------------------------------------------------------------------
 // Constructor
 // ------------------------------------------------------------------
-reload_info::reload_info(const llama_model_loader & ml) {
+reload_info::reload_info(const llama_model_loader & ml) : fp8_w8a8(ml.fp8_w8a8) {
     if (ml.repack_tensors) {
         // -rtr repacks host tensors in place (type changes to the interleaved
         // _R4/_R8/_R16 variants); a later restore writes the plain file type,
@@ -421,6 +437,7 @@ static bool reattach_split_tensor_to_shared(llama_model & model, const char * na
     tensor->buffer = src.original_buffer;
     tensor->data   = src.original_data;
     tensor->type   = src.original_type;
+    reload_fp8_input_scale(tensor, src, model.reload->fp8_w8a8);
     for (int i = 0; i < GGML_MAX_DIMS; ++i) {
         tensor->ne[i] = src.original_ne[i];
         tensor->nb[i] = src.original_nb[i];
@@ -442,6 +459,7 @@ static bool reattach_split_tensor_to_shared(llama_model & model, const char * na
                 extra->splits[i]->data   = os.data;
                 extra->splits[i]->buffer = os.buffer;
                 extra->splits[i]->type   = src.original_type;
+                reload_fp8_input_scale(extra->splits[i], src, model.reload->fp8_w8a8);
                 for (int j = 0; j < GGML_MAX_DIMS; ++j) {
                     extra->splits[i]->ne[j] = os.ne[j];
                     extra->splits[i]->nb[j] = os.nb[j];
@@ -686,7 +704,7 @@ static bool reload_tensor_split_path(
         bool returning_to_original,
         ggml_backend_buffer_t old_buf)
 {
-		(void)curr_type;
+    (void)curr_type;
     const char * name = ggml_get_name(tensor);
 
     if (returning_to_original) {
@@ -751,7 +769,7 @@ static bool reload_tensor_non_split_path(
         bool returning_to_original,
         ggml_backend_buffer_t old_buf)
 {
-		(void)curr_type;
+    (void)curr_type;
 #ifndef NDEBUG
     const char * name = ggml_get_name(tensor);
 #endif
@@ -763,6 +781,7 @@ static bool reload_tensor_non_split_path(
         tensor->buffer = src.original_buffer;
         tensor->data   = src.original_data;
         tensor->type   = src.original_type;
+        reload_fp8_input_scale(tensor, src, model.reload->fp8_w8a8);
         for (int i = 0; i < GGML_MAX_DIMS; ++i) {
             tensor->ne[i] = src.original_ne[i];
             tensor->nb[i] = src.original_nb[i];
@@ -811,9 +830,9 @@ static bool reload_tensor_non_split_path(
 // apply_tensor_type_change
 // ------------------------------------------------------------------
 static bool apply_tensor_type_change(
-        llama_model & /*model*/,
+        llama_model & model,
         struct ggml_tensor * tensor,
-        tensor_reload_source & /*src*/,
+        tensor_reload_source & src,
         ggml_type curr_type)
 {
 #ifndef NDEBUG
@@ -821,6 +840,7 @@ static bool apply_tensor_type_change(
     (void)name;
 #endif
     tensor->type = curr_type;
+    reload_fp8_input_scale(tensor, src, model.reload->fp8_w8a8);
 
     int n_dims = 0;
     for (int i = GGML_MAX_DIMS - 1; i >= 0; --i) {
@@ -877,6 +897,7 @@ static bool apply_tensor_type_change(
             auto split = extra->splits[i];
             if (!split) continue;
             split->type = curr_type;
+            reload_fp8_input_scale(split, src, model.reload->fp8_w8a8);
             auto t = ggml_new_tensor(ctx, curr_type, n_dims, split->ne);
             if (t) {
                 for (int j = 0; j < GGML_MAX_DIMS; ++j) split->nb[j] = t->nb[j];
@@ -941,15 +962,38 @@ bool reload_info::reload_tensor(const char * name, llama_model & model) {
         LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: %s; skipping\n", name, reason);
         return false;
     }
+    if (curr_type == GGML_TYPE_NVFP4) {
+        LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: the file stores it as NVFP4 (type 40), which is converted only at load time; skipping\n", name);
+        return false;
+    }
+
+    if (curr_type == GGML_TYPE_F8_E4M3) {
+        LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: the file stores it as F8_E4M3 (type 43), which is converted only at load time; skipping\n", name);
+        return false;
+    }
 
     ggml_backend_buffer_t old_buf = tensor->buffer;
     bool returning = (curr_type == src.original_type);
+
+    // Row views of a merged weight pair keep the storage and type of the original tensor
+    if (!returning) {
+        for (auto & p : model.tensors_by_name) {
+            if (p.second->view_src == tensor) {
+                LLAMA_LOG_WARN("hotswap: tensor '%s' cannot change type: view '%s' uses its storage; skipping\n", name, p.first.c_str());
+                return false;
+            }
+        }
+    }
 
     // A same-dtype swap reattaches the original buffer and refreshes its data;
     // that is impossible when the original data lives inside a read-only file
     // mapping, so refuse instead of silently keeping the old weights
     if (returning && tensor_data_in_mmap(model, src.original_data)) {
         LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: its original data is mmap-backed (read-only); skipping\n", name);
+        return false;
+    }
+    if (returning && model.defer_ple_copies && ggml_backend_buffer_is_host(src.original_buffer)) {
+        LLAMA_LOG_WARN("hotswap: tensor '%s' cannot be hot-swapped: --defer-ple copied it out of a file mapping; skipping\n", name);
         return false;
     }
 
@@ -1042,6 +1086,11 @@ bool reload_info::reload_changed_tensors(llama_model & model) {
             if (p.first == kv.first) { tensor = p.second; break; }
         }
         if (!tensor) continue;
+
+        if (ggml_get_input_scale(tensor) > 0.0f) {
+            LLAMA_LOG_ERROR("hotswap: tensor '%s' has a static input scale, which is set only at load time; no tensor is reloaded\n", kv.first.c_str());
+            return false;
+        }
 
         bool dims_ok = true;
         for (int i = 0; i < GGML_MAX_DIMS; ++i) {

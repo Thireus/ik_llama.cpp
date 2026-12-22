@@ -52,6 +52,9 @@ add_library(llama
             llama-load-tensors.cpp
             llama-build-context.h
             llama-build-context.cpp
+            llama-moe-cache.h
+            llama-moe-cache.cpp
+            llama-lora.cpp
             llama-model.h
             llama-model.cpp
             llama-reload-info.h
@@ -72,7 +75,9 @@ add_library(llama
             # graphs
             graphs/build_llama.cpp
             graphs/build_muse_glimmer.cpp
+            graphs/build_ricursive.cpp
             graphs/build_mistral3.cpp
+            graphs/build_nemochonk.cpp
             graphs/build_deci.cpp
             graphs/build_baichuan.cpp
             graphs/build_xverse.cpp
@@ -83,17 +88,25 @@ add_library(llama
             graphs/build_starcoder2.cpp
             graphs/build_refact.cpp
             graphs/build_bert.cpp
+            graphs/build_inkling2.cpp
+            graphs/build_dory.cpp
             graphs/build_bloom.cpp
             graphs/build_mpt.cpp
             graphs/build_stablelm.cpp
             graphs/build_seedoss.cpp
             graphs/build_laguna.cpp
+            graphs/build_k2horizon.cpp
+            graphs/build_step5.cpp
             graphs/build_step35.cpp
             graphs/build_qwen.cpp
             graphs/build_qwen2.cpp
             graphs/build_qwen3.cpp
             graphs/build_mellum.cpp
+            graphs/build_maple.cpp
             graphs/build_qwen3next.cpp
+            graphs/build_lfm2.cpp
+            graphs/build_lfm3.cpp
+            graphs/build_qwen4exp.cpp
             graphs/build_qwen35.cpp
             graphs/build_phi2.cpp
             graphs/build_phi3.cpp
@@ -103,12 +116,14 @@ add_library(llama
             graphs/build_orion.cpp
             graphs/build_internlm2.cpp
             graphs/build_minicpm.cpp
+            graphs/build_minicpm5_moe.cpp
             graphs/build_gemma.cpp
             graphs/build_gemma2.cpp
             graphs/build_gemma3.cpp
             graphs/build_gemma4.cpp
             graphs/build_dflash.cpp
             graphs/build_mamba.cpp
+            graphs/build_nemotron_h.cpp
             graphs/build_command_r.cpp
             graphs/build_olmo.cpp
             graphs/build_openelm.cpp
@@ -128,13 +143,23 @@ add_library(llama
             graphs/build_ernie45.cpp
             graphs/build_hunyuan.cpp
             graphs/build_mimo2.cpp
+            graphs/build_flint.cpp
             graphs/build_openai.cpp
             graphs/build_bailingmoe2.cpp
             graphs/build_bailingmoe3.cpp
+            graphs/build_kimi_k3.cpp
+            graphs/build_glm5next.cpp
+            graphs/build_raon1.cpp
+            graphs/build_xing4.cpp
             graphs/build_minimaxm2.cpp
             graphs/build_minimaxm3.cpp
             graphs/build_smollm3.cpp
+            graphs/build_spark2_5.cpp
             )
+
+if (GGML_NUMA_SHARD)
+    target_sources(llama PRIVATE llama-numa.h llama-numa.cpp)
+endif()
 
 target_include_directories(llama PUBLIC . ../include)
 target_include_directories(llama PRIVATE ../ggml/src)
@@ -152,4 +177,8 @@ if (GGML_MAX_CONTEXTS)
 endif()
 if (GGML_MAX_SRC)
   add_compile_definitions(GGML_MAX_SRC=${GGML_MAX_SRC})
+endif()
+if (WIN32 AND DEFINED GGML_WIN_VER)
+    # llama needs this too (ggml/src has it) or the _WIN32_WINNT>=0x602 gate kills prefetch.
+    target_compile_definitions(llama PRIVATE _WIN32_WINNT=${GGML_WIN_VER})
 endif()

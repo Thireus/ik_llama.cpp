@@ -2,7 +2,19 @@
 #include "../llama-model.h"
 #include "../llama-context.h"
 
+#include <algorithm>
 #include <vector>
+
+// BailingMoE3 checkpoints rotate adjacent rotary pairs (2i, 2i + 1), but M-RoPE rotates NEOX pairs
+// (i, i + n_rot / 2). De-interleave the rotary dims [x0 x1 x2 x3 ...] -> [x0 x2 ... | x1 x3 ...]
+// so the pairs match. Applied to both q and k, so q . k and the cached keys are unchanged.
+static ggml_tensor * mrope_deinterleave_rotary_dims(ggml_context * ctx, ggml_tensor * x) {
+    const int64_t n_rot = x->ne[0], n_head = x->ne[1], n_tokens = x->ne[2];
+    x = ggml_cont(ctx, x);
+    x = ggml_reshape_4d(ctx, x, 2, n_rot / 2, n_head, n_tokens);
+    x = ggml_cont(ctx, ggml_permute(ctx, x, 1, 0, 2, 3));
+    return ggml_reshape_3d(ctx, x, n_rot, n_head, n_tokens);
+}
 
 // Per-rank attention for DEEPSEEK2 under -sm graph (requires -fa + -mla>=1).
 
@@ -108,6 +120,16 @@ ggml_tensor * llm_build_context::build_deepseek2_tp_attention(
         if (rope_cache) {
             q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
             k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
+        } else if (hparams.use_mrope()) {
+            // BailingMoe3-VL: mrope sections over the rotary part of Q/K
+            q_rope = mrope_deinterleave_rotary_dims(ctx0, q_rope);
+            k_rope = mrope_deinterleave_rotary_dims(ctx0, k_rope);
+            int sections[4];
+            std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+            q_rope = ggml_rope_multi(ctx0, q_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            k_rope = ggml_rope_multi(ctx0, k_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                    n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
         } else {
             q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type,
                     n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
@@ -330,8 +352,12 @@ ggml_tensor * llm_build_context::build_deepseek2_tp_attention(
     return combined;
 }
 
-static inline int dsa_n_top_k(const llama_context & lctx) {
+int llm_build_context::dsa_n_top_k(const llama_context & lctx) {
     int n_top_k = lctx.model.hparams.indexer_top_k;
+    // Tuning knob: --dsa-top-k (cparams.dsa_top_k) lets us vary the kept-key count to characterize
+    // selection quality. <0 means use the model's configured top_k. With the model's configured
+    // top_k (2048) on heavily-quantized (IQ2_M) weights the indexer currently under-ranks some
+    // critical keys; a near-n_kv value stays coherent.
     if (lctx.cparams.dsa_top_k >= 0) n_top_k = lctx.cparams.dsa_top_k;
     return n_top_k;
 }
@@ -339,7 +365,7 @@ static inline bool dsa_should_use(const llama_context & lctx) {
     return lctx.cparams.mtp_op_type == MTP_OP_NONE && lctx.cparams.dsa && lctx.model.arch == LLM_ARCH_GLM_DSA && !lctx.kv_self.kr_l.empty();
 }
 static inline bool dsa_can_use_fast_path(const llama_context & lctx, int n_tokens, int n_kv) {
-    auto n_top_k = dsa_n_top_k(lctx);
+    auto n_top_k = llm_build_context::dsa_n_top_k(lctx);
     if (n_tokens == 1 && n_top_k < n_kv && n_top_k%256 == 0 && lctx.cparams.flash_attn && (lctx.cparams.mla_attn == 1 || lctx.cparams.mla_attn == 3)) {
         // We need this check because we need to pretend that the KV cache is F32 so we can use ggml_get_rows to extract
         // the rows selected by the indexer. In order this to work, the KV cache row size must be a multiple of sizeof(float).
@@ -390,7 +416,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     // ---- indexer_q : {head_size * n_ihead, n_tokens} ----
     ggml_tensor * indexer_q = nullptr;
     if (n_top_k < n_kv) {
-        indexer_q = ggml_mul_mat(ctx0, layer.indexer_attn_q_b, qr);
+        indexer_q = llm_build_mm(model, ctx0, layer.indexer_attn_q_b, qr);
         cb(indexer_q, "dsa_indexer_q", il);
 
         // split rope/nope along dim0, per head
@@ -412,7 +438,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     }
 
     // ---- indexer_k : {head_size, n_tokens} (single key head, MQA) ----
-    ggml_tensor * indexer_k = ggml_mul_mat(ctx0, layer.indexer_attn_k, cur);
+    ggml_tensor * indexer_k = llm_build_mm(model, ctx0, layer.indexer_attn_k, cur);
     // LayerNorm (with weight + bias) over head_size
     indexer_k = llm_build_norm(ctx0, indexer_k, hparams, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, cb, il);
     cb(indexer_k, "dsa_indexer_k", il);
@@ -444,6 +470,15 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
         }
         indexer_k = ggml_hadamard(ctx0, indexer_k, head_size);
     }
+
+    return build_dsa_top_k(gf, il, cur, indexer_q, indexer_k, KQ_mask, n_top_k);
+}
+
+ggml_tensor * llm_build_context::build_dsa_top_k(ggml_cgraph * gf, int il, ggml_tensor * cur,
+        ggml_tensor * indexer_q, ggml_tensor * indexer_k, ggml_tensor * KQ_mask, int n_top_k) {
+    const auto & layer = model.layers[il];
+    const int n_ihead = hparams.indexer_n_head;
+    const int head_size = hparams.indexer_head_size;
 
     // ---- write the batch's indexer keys into the persistent indexer-key cache at kv_head ----
     // kr_l[il] is [head_size, kv_size] (F16, MQA single head). Store {head_size, n_tokens}.
@@ -482,7 +517,7 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
     cb(cached_k, "dsa_cached_k", il);
 
     // ---- indexer weights : {n_ihead, n_tokens} ----
-    ggml_tensor * indexer_weights = ggml_mul_mat(ctx0, layer.indexer_proj, cur);
+    ggml_tensor * indexer_weights = llm_build_lora_mm(lctx, ctx0, layer.indexer_proj, cur);
     indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(head_size * n_ihead)));
     cb(indexer_weights, "dsa_indexer_weights", il);
 
@@ -503,7 +538,8 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
             cb(indexer_score, "dsa_indexer_score_sink", il);
             ggml_build_forward_expand(gf, indexer_score);
         }
-        auto topk = ggml_indexer_topk(ctx0, indexer_k_b, indexer_q, indexer_weights, indexer_score, GGML_UNARY_OP_RELU, n_top_k);
+        auto topk = ggml_indexer_topk(ctx0, indexer_k_b, indexer_q, indexer_weights, indexer_score, nullptr,
+                GGML_UNARY_OP_RELU, n_top_k, 0, false, nullptr);
         if (supports_op(topk)) {
             ggml_build_forward_expand(gf, topk);
             return topk;
@@ -627,16 +663,10 @@ ggml_tensor * llm_build_context::build_deepseek2_dsa_indexer(
 // partially-written CUDA destination keeps uninitialized (garbage) rows.
 ggml_tensor * llm_build_context::build_deepseek2_dsa_sparse_mask(
         ggml_tensor * sorted,
-        ggml_tensor * KQ_mask) {
+        ggml_tensor * KQ_mask, int n_top_k) {
     const int64_t n_kv_local = KQ_mask->ne[0];
     const int64_t n_tok      = sorted->ne[1];
 
-    int64_t n_top_k = (int64_t) hparams.indexer_top_k;
-    // Tuning knob: --dsa-top-k (cparams.dsa_top_k) lets us vary the kept-key count to characterize
-    // selection quality. <0 means use the model's configured top_k. With the model's configured
-    // top_k (2048) on heavily-quantized (IQ2_M) weights the indexer currently under-ranks some
-    // critical keys; a near-n_kv value stays coherent.
-    if (lctx.cparams.dsa_top_k >= 0) n_top_k = lctx.cparams.dsa_top_k;
     if (n_top_k > n_kv_local) n_top_k = n_kv_local;
 
     // Penalty magnitude for non-top-k keys. On the soft_max (-fa 0) path this F32 -BIG is added to
@@ -726,8 +756,10 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
         bool use_f32_attn_precision,
         bool is_lite,
         bool pp_opt) {
+    const uint32_t n_embd_head_k       = hparams.n_embd_head_k_mla_impl ? hparams.n_embd_head_k_mla() : hparams.n_embd_head_k(0);
+    const uint32_t n_embd_head_v       = hparams.n_embd_head_v_mla_impl ? hparams.n_embd_head_v_mla() : hparams.n_embd_head_v(0);
     const uint32_t n_embd_head_qk_rope = hparams.n_rot;
-    const uint32_t n_embd_head_qk_nope = hparams.n_embd_head_k(0) - hparams.n_rot;
+    const uint32_t n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
     const uint32_t kv_lora_rank = hparams.n_lora_kv;
     const uint32_t q_lora_rank  = hparams.n_lora_q;
     ggml_tensor * cur;
@@ -763,7 +795,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             if (!is_lite) {
                 q = ggml_view_2d(ctx0, mqa, q_lora_rank, n_tokens, mqa->nb[1], 0);
                 q = llm_build_norm(ctx0, q, hparams, model.layers[il].attn_q_a_norm, NULL, LLM_NORM_RMS, cb, il);
-                q = ggml_mul_mat(ctx0, model.layers[il].wq_b, q);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq_b, q);
                 qnb1 = q->nb[1];
                 cb(q, "q", il);
                 kv_rope_compressed = ggml_view_2d(ctx0, mqa, kv_lora_rank + n_embd_head_qk_rope, n_tokens, mqa->nb[1],
@@ -775,19 +807,19 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                 qnb1 = mqa->nb[1];
             }
             q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens,
-                ggml_row_size(q->type, hparams.n_embd_head_k(il)), qnb1, 0);
+                ggml_row_size(q->type, n_embd_head_k), qnb1, 0);
             q_rope = ggml_view_3d(ctx0, q, n_embd_head_qk_rope, n_head, n_tokens,
-                ggml_row_size(q->type, hparams.n_embd_head_k(il)), qnb1, ggml_row_size(q->type, n_embd_head_qk_nope));
+                ggml_row_size(q->type, n_embd_head_k), qnb1, ggml_row_size(q->type, n_embd_head_qk_nope));
             k_rope = ggml_view_3d(ctx0, kv_rope_compressed, n_embd_head_qk_rope, 1, n_tokens,
                     mqa->nb[1], mqa->nb[1], ggml_row_size(kv_rope_compressed->type, kv_lora_rank));
             kv_compressed = ggml_view_2d(ctx0, kv_rope_compressed, kv_lora_rank, n_tokens, mqa->nb[1], 0);
         }
         else {
             if (!is_lite) {
-                q = ggml_mul_mat(ctx0, model.layers[il].wq_a, cur);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq_a, cur);
                 cb(q, "q", il);
 
-                kv_rope_compressed = ggml_mul_mat(ctx0, model.layers[il].wkv_a_mqa, cur);
+                kv_rope_compressed = llm_build_mm(model, ctx0, model.layers[il].wkv_a_mqa, cur);
                 cb(kv_rope_compressed, "kv_rope_compressed", il);
 
                 ggml_build_forward_expand(gf, q);
@@ -813,7 +845,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                             if (lctx.cparams.flash_attn) {
                                 last_sparse_mask_fa = ggml_indexer_mask(ctx0, KQ_mask, dsa_last_full_sorted);
                             } else {
-                                last_sparse_mask = build_deepseek2_dsa_sparse_mask(dsa_last_full_sorted, KQ_mask);
+                                last_sparse_mask = build_deepseek2_dsa_sparse_mask(dsa_last_full_sorted, KQ_mask, dsa_n_top_k(lctx));
                             }
                         }
                     }
@@ -828,13 +860,13 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
                     }
                 }
 
-                q = ggml_mul_mat(ctx0, model.layers[il].wq_b, q);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq_b, q);
                 cb(q, "q", il);
             } else {
-                q = ggml_mul_mat(ctx0, model.layers[il].wq, cur);
+                q = llm_build_mm(model, ctx0, model.layers[il].wq, cur);
                 cb(q, "q", il);
 
-                kv_rope_compressed = ggml_mul_mat(ctx0, model.layers[il].wkv_a_mqa, cur);
+                kv_rope_compressed = llm_build_mm(model, ctx0, model.layers[il].wkv_a_mqa, cur);
                 cb(kv_rope_compressed, "kv_rope_compressed", il);
 
                 ggml_build_forward_expand(gf, q);
@@ -842,12 +874,12 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             }
 
             q_nope = ggml_view_3d(ctx0, q, n_embd_head_qk_nope, n_head, n_tokens,
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il)),
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il) * n_head), 0);
+                    ggml_row_size(q->type, n_embd_head_k),
+                    ggml_row_size(q->type, n_embd_head_k * n_head), 0);
 
             q_rope = ggml_view_3d(ctx0, q, n_embd_head_qk_rope, n_head, n_tokens,
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il)),
-                    ggml_row_size(q->type, hparams.n_embd_head_k(il) * n_head),
+                    ggml_row_size(q->type, n_embd_head_k),
+                    ggml_row_size(q->type, n_embd_head_k * n_head),
                     ggml_row_size(q->type, n_embd_head_qk_nope));
 
             k_rope = ggml_view_3d(ctx0, kv_rope_compressed, n_embd_head_qk_rope, 1, n_tokens,
@@ -865,15 +897,27 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
 
         ggml_build_forward_expand(gf, q_rope);
         ggml_build_forward_expand(gf, k_rope);
-        if (rope_cache) {
-            q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
-            k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
-        } else {
-            q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                    ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+        if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE) {
+            if (rope_cache) {
+                q_rope = ggml_rope_fast(ctx0, q_rope, rope_cache);
+                k_rope = ggml_rope_fast(ctx0, k_rope, rope_cache);
+            } else if (hparams.use_mrope()) {
+                // BailingMoe3-VL: mrope sections over the rotary part of Q/K
+                q_rope = mrope_deinterleave_rotary_dims(ctx0, q_rope);
+                k_rope = mrope_deinterleave_rotary_dims(ctx0, k_rope);
+                int sections[4];
+                std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
+                q_rope = ggml_rope_multi(ctx0, q_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                        n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+                k_rope = ggml_rope_multi(ctx0, k_rope, inp_pos, nullptr, n_rot, sections, rope_type,
+                        n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            } else {
+                q_rope = ggml_rope_ext(ctx0, q_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor_scaled, beta_fast, beta_slow);
 
-            k_rope = ggml_rope_ext(ctx0, k_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
-                    ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+                k_rope = ggml_rope_ext(ctx0, k_rope, inp_pos, nullptr, n_rot, rope_type, n_ctx_orig, freq_base, freq_scale,
+                        ext_factor, attn_factor_scaled, beta_fast, beta_slow);
+            }
         }
         cb(q_rope, "q_rope", il);
         cb(k_rope, "k_rope", il);
@@ -920,107 +964,28 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             ggml_tensor * kqv;
 
             if (lctx.cparams.mla_attn > 1 && lctx.cparams.flash_attn && pp_opt) { // PP for mla=2,3
-
-                auto kv_cache_nope = ggml_view_2d(ctx0, kv_self.k_l[il], kv_lora_rank, n_kv, kv_self.k_l[il]->nb[1],
-                        ggml_row_size(kv_self.k_l[il]->type, n_embd_head_qk_rope));
-
-                auto kv_f32_size = model.layers[il].wkv_b->ne[1] * kv_cache_nope->ne[1] * sizeof(float) / (1024*1024);
-                int n_max_head = n_head;
-                if (cparams.attn_max_batch > 0 && kv_f32_size > cparams.attn_max_batch) {
-                    n_max_head = 1;
-                    for (int niter = 2; niter < n_head; ++niter) {
-                        if (n_head % niter == 0 && kv_f32_size/niter <= cparams.attn_max_batch) {
-                            n_max_head = n_head/niter;
-                            break;
-                        }
-                    }
-                }
-                GGML_ASSERT(n_head % n_max_head == 0);
-
-                auto n_per_head = model.layers[il].wkv_b->ne[1] / n_head;
-
-                auto kv_cache_rope = ggml_view_3d(ctx0, kv_self.k_l[il], n_embd_head_qk_rope, n_kv, 1,
-                        kv_self.k_l[il]->nb[1], kv_self.k_l[il]->nb[2], 0); //ggml_row_size(kv_self.k_l[il]->type, kv_lora_rank));
-
-                // There is still an issue with one or more of the ops GGML_OP_REPEAT, GGML_OP_CONCAT, GGML_OP_CPY on CUDA when
-                // the KV cache is quantized. Hence, in that case we will simply use fp16 for now.
-                // The downside of the following line is that fp16 will be used even if attention is computed on the CPU
-                // if the build is with CUDA enabled.
-                auto kv_type = lctx.backends.size() == 1 && lctx.backends.front() == lctx.backend_cpu ? kv_self.k_l[il]->type : GGML_TYPE_F16;
-
-                ggml_tensor repeater;
-                repeater.ne[0] = n_embd_head_qk_rope; repeater.ne[1] = n_kv; repeater.ne[2] = n_max_head; repeater.ne[3] = 1;
-                ggml_tensor * k_rope;
-                if (kv_cache_rope->type == kv_type) {
-                    k_rope = ggml_repeat(ctx0, kv_cache_rope, &repeater);
-                } else {
-                    auto kv_cache_rope_f16 = ggml_cast(ctx0, kv_cache_rope, GGML_TYPE_F16);
-                    k_rope = ggml_repeat(ctx0, kv_cache_rope_f16, &repeater);
-                }
-                cb(k_rope, "k_rope", il);
-
-                //auto q = ggml_concat(ctx0, q_nope, q_rope, 0);
                 auto q = ggml_concat(ctx0, q_rope, q_nope, 0);
                 q = ggml_permute(ctx0, q, 0, 2, 1, 3);
                 cb(q, "q_concat", il);
-
                 ggml_build_forward_expand(gf, q);
 
-                for (int iter = 0; iter < n_head/n_max_head; ++iter) {
+                mla_pp_params p;
+                p.gf = gf;
+                p.il = il;
+                p.q = q;
+                p.cache = kv_self.k_l[il];
+                p.wkv_b = model.layers[il].wkv_b;
+                p.mask = sparse_mask_fa;
+                p.dsa_last_full_sorted = use_dsa ? dsa_last_full_sorted : nullptr;
+                p.n_head = n_head;
+                p.n_embd_head_k = n_embd_head_qk_nope + n_embd_head_qk_rope;
+                p.n_embd_head_v = n_embd_head_v;
+                p.n_extra = n_embd_head_qk_rope;
+                p.kv_lora_rank = kv_lora_rank;
+                p.kq_scale = kq_scale;
+                p.force_flash_f32 = use_f32_attn_precision;
 
-                    auto wkv_b = ggml_view_2d(ctx0, model.layers[il].wkv_b, model.layers[il].wkv_b->ne[0], n_per_head*n_max_head,
-                            model.layers[il].wkv_b->nb[1], model.layers[il].wkv_b->nb[1]*n_per_head*n_max_head*iter);
-
-                    auto kv_f32 = ggml_mul_mat(ctx0, wkv_b, kv_cache_nope);
-                    cb(kv_f32, "kv_f32", il);
-
-                    auto v_f32 = ggml_view_3d(ctx0, kv_f32, hparams.n_embd_head_v_full, n_kv, n_max_head,
-                            ggml_row_size(kv_f32->type, n_max_head * (n_embd_head_qk_nope + hparams.n_embd_head_v_full)),
-                            ggml_row_size(kv_f32->type, n_embd_head_qk_nope + hparams.n_embd_head_v_full),
-                            ggml_row_size(kv_f32->type, n_embd_head_qk_nope));
-                    cb(v_f32, "v_f32", il);
-
-                    auto k_nope_f32 = ggml_view_3d(ctx0, kv_f32, n_embd_head_qk_nope, n_kv, n_max_head,
-                            ggml_row_size(kv_f32->type, n_max_head * (n_embd_head_qk_nope + hparams.n_embd_head_v_full)),
-                            ggml_row_size(kv_f32->type, n_embd_head_qk_nope + hparams.n_embd_head_v_full), 0);
-                    cb(k_nope_f32, "k_nope_f32", il);
-
-                    auto v = ggml_cast(ctx0, v_f32, kv_type);
-                    cb(v, "v", il);
-
-                    auto k_nope = ggml_cast(ctx0, k_nope_f32, kv_type);
-                    cb(k_nope, "k_nope", il);
-
-                    ggml_build_forward_expand(gf, k_nope);
-                    ggml_build_forward_expand(gf, v);
-
-                    //auto k = ggml_concat(ctx0, k_nope, k_rope, 0);
-                    auto k = ggml_concat(ctx0, k_rope, k_nope, 0);
-                    cb(k, "k", il);
-
-                    ggml_build_forward_expand(gf, k);
-
-                    auto q_iter = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_max_head,
-                            q->nb[1], q->nb[2], q->nb[2]*n_max_head*iter);
-
-                    kqv = ggml_flash_attn_ext(ctx0, q_iter, k, v, sparse_mask_fa, kq_scale, hparams.f_max_alibi_bias, 0.f);
-                    if (use_f32_attn_precision || q->ne[1] <= 8) {
-                        ggml_flash_attn_ext_set_prec(kqv, GGML_PREC_F32);
-                    }
-                    if (use_dsa && dsa_last_full_sorted) {
-                        kqv->src[5] = dsa_last_full_sorted;
-                    }
-                    cb(kqv, "kqv", il);
-
-                    if (iter == 0) {
-                        cur = ggml_reshape_2d(ctx0, kqv, n_embd_head_v*n_max_head, n_tokens);
-                    } else {
-                        cur = ggml_concat(ctx0, cur, ggml_reshape_2d(ctx0, kqv, n_embd_head_v*n_max_head, n_tokens), 0);
-                    }
-                    ggml_build_forward_expand(gf, cur);
-
-                }
-
+                cur = build_mla_expanded_pp(p);
             }
             else {
 
@@ -1181,28 +1146,28 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
         else {
 
             // {kv_lora_rank, n_head * (n_embd_head_qk_nope + n_embd_head_v)} * {kv_lora_rank, n_tokens} -> {n_head * (n_embd_head_qk_nope + n_embd_head_v), n_tokens}
-            struct ggml_tensor * kv = ggml_mul_mat(ctx0, model.layers[il].wkv_b, kv_compressed);
+            struct ggml_tensor * kv = llm_build_mm(model, ctx0, model.layers[il].wkv_b, kv_compressed);
             cb(kv, "kv", il);
 
             // split into {n_head * n_embd_head_qk_nope, n_tokens}
             struct ggml_tensor * k_nope = ggml_view_3d(ctx0, kv, n_embd_head_qk_nope, n_head, n_tokens,
-                    ggml_row_size(kv->type, n_embd_head_qk_nope + hparams.n_embd_head_v_full),
-                    ggml_row_size(kv->type, n_head * (n_embd_head_qk_nope + hparams.n_embd_head_v_full)),
+                    ggml_row_size(kv->type, n_embd_head_qk_nope + n_embd_head_v),
+                    ggml_row_size(kv->type, n_head * (n_embd_head_qk_nope + n_embd_head_v)),
                     0);
             cb(k_nope, "k_nope", il);
 
             // and {n_head * n_embd_head_v, n_tokens}
-            struct ggml_tensor * v_states = ggml_view_3d(ctx0, kv, hparams.n_embd_head_v_full, n_head, n_tokens,
-                    ggml_row_size(kv->type, (n_embd_head_qk_nope + hparams.n_embd_head_v_full)),
-                    ggml_row_size(kv->type, (n_embd_head_qk_nope + hparams.n_embd_head_v_full)*n_head),
+            struct ggml_tensor * v_states = ggml_view_3d(ctx0, kv, n_embd_head_v, n_head, n_tokens,
+                    ggml_row_size(kv->type, (n_embd_head_qk_nope + n_embd_head_v)),
+                    ggml_row_size(kv->type, (n_embd_head_qk_nope + n_embd_head_v)*n_head),
                     ggml_row_size(kv->type, (n_embd_head_qk_nope)));
             cb(v_states, "v_states", il);
 
             v_states = ggml_cont(ctx0, v_states);
             cb(v_states, "v_states", il);
 
-            v_states = ggml_view_2d(ctx0, v_states, hparams.n_embd_head_v_full * n_head, n_tokens,
-                    ggml_row_size(kv->type, hparams.n_embd_head_v_full * n_head),
+            v_states = ggml_view_2d(ctx0, v_states, n_embd_head_v * n_head, n_tokens,
+                    ggml_row_size(kv->type, n_embd_head_v * n_head),
                     0);
             cb(v_states, "v_states", il);
 
@@ -1233,8 +1198,7 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
 }
 
 ggml_cgraph * llm_build_context::build_deepseek2() {
-    const bool tp_mode = (model.split_mode == LLAMA_SPLIT_MODE_GRAPH ||
-                          model.split_mode == LLAMA_SPLIT_MODE_ATTN);
+    const bool tp_mode = model.split_mode == LLAMA_SPLIT_MODE_GRAPH;
 #ifdef GGML_USE_VULKAN
     const bool use_f32_attn_precision = true;
 #else
@@ -1426,7 +1390,24 @@ ggml_cgraph * llm_build_context::build_deepseek2() {
         inpL = cur;
     }
 
-    cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
+    if (lctx.cparams.mtp) {
+        ggml_tensor * mtp_hidden = llm_build_norm(ctx0, inpL, hparams, model.output_norm,
+                nullptr, LLM_NORM_RMS, cb, -1);
+        cb(mtp_hidden, "result_norm", -1);
+        ggml_set_output(mtp_hidden);
+
+        if (n_outputs == 0) {
+            ggml_build_forward_expand(gf, mtp_hidden);
+            return gf;
+        }
+
+        if (mtp_hidden->ne[1] > n_outputs) {
+            mtp_hidden = ggml_get_rows(ctx0, mtp_hidden, build_inp_out_ids());
+        }
+        cur = build_output(lctx, ctx0, mtp_hidden, model.output, cb);
+    } else {
+        cur = build_output(lctx, ctx0, inpL, model.output, model.output_norm, cb);
+    }
     cb(cur, "result_output", -1);
 
     ggml_build_forward_expand(gf, cur);
@@ -1447,6 +1428,8 @@ struct ggml_tensor * llm_build_context::build_deepseek2_mtp(
 #endif
 
     const int il = hparams.n_layer - 1;
+    const bool emit_logits = lctx.cparams.mtp_op_type == MTP_OP_DRAFT_GEN ||
+                             lctx.cparams.mtp_op_type == MTP_OP_UPDATE_ACCEPTED;
 
     const uint32_t n_embd_head_k_mtp   = hparams.n_embd_head_k(il);
 
@@ -1475,6 +1458,10 @@ struct ggml_tensor * llm_build_context::build_deepseek2_mtp(
     cur = build_deepseek2_layer_attention(gf, il, cur, KQ_mask, inp_pos, nullptr,
                                                   kq_scale, attn_factor_scaled,
                                                   use_f32_attn_precision, false, false);
+
+    if (!emit_logits) {
+        return cur;
+    }
 
     // Residual + FFN
     ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);

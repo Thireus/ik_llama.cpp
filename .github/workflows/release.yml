@@ -23,7 +23,7 @@ env:
 jobs:
   macOS-arm64:
     #if: false
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Clone
@@ -33,6 +33,7 @@ jobs:
           fetch-depth: 0
 
       - name: ccache
+        continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
         with:
           key: macOS-latest-cmake-arm64
@@ -87,17 +88,20 @@ jobs:
           fetch-depth: 0
 
       - name: ccache
+        continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
         with:
           key: macOS-latest-cmake-x64
           evict-old-files: 1d
+          # Homebrew has no bottles for macOS Intel: its ccache builds llvm and rust from source (over 5 h)
+          install: binary
 
       - name: Dependencies
         id: depends
         continue-on-error: true
         run: |
           brew update
-          brew install curl
+          # curl is not linked (LLAMA_CURL is off) and would be built from source
 
       - name: Build
         id: cmake_build
@@ -134,6 +138,7 @@ jobs:
   ubuntu-22-cpu:
     #if: false
     strategy:
+      fail-fast: false # one failing job must not cancel its siblings
       matrix:
         include:
           - build: 'x64'
@@ -151,6 +156,7 @@ jobs:
           fetch-depth: 0
 
       - name: ccache
+        continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
         with:
           key: ubuntu-cpu-cmake
@@ -385,6 +391,7 @@ jobs:
     runs-on: windows-2022
 
     strategy:
+      fail-fast: false # one failing job must not cancel its siblings
       matrix:
         arch: ['x64'] #, 'arm64'
 
@@ -394,7 +401,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install unzip
+        continue-on-error: true
+        run: |
+          # ccache-action unpacks the Windows ccache zip with unzip, which Git Bash no longer ships
+          choco install unzip -y --no-progress
+
       - name: ccache
+        continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
         with:
           key: windows-latest-cmake-cpu-${{ matrix.arch }}
@@ -504,6 +518,7 @@ jobs:
     runs-on: windows-2022
 
     strategy:
+      fail-fast: false # one failing job must not cancel its siblings
       matrix:
         # include allows us to carry both march and optional mtune per entry
         include:
@@ -632,7 +647,14 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install unzip
+        continue-on-error: true
+        run: |
+          # ccache-action unpacks the Windows ccache zip with unzip, which Git Bash no longer ships
+          choco install unzip -y --no-progress
+
       - name: ccache
+        continue-on-error: true # without ccache the build still runs, only slower
         uses: ggml-org/ccache-action@v1.2.21
         with:
           key: windows-latest-cmake-cpu-${{ env.BUILD_LABEL }}

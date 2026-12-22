@@ -186,7 +186,7 @@ struct mtmd_cli_context {
                                    : params.n_threads_batch != -1 ? params.n_threads_batch
                                                                   : params.n_threads;
         mparams.verbosity        = params.verbosity > 0 ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_INFO;
-        mparams.flash_attn_type = params.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        mparams.flash_attn_type  = params.mtmd_flash_attn == LLAMA_FLASH_ATTN_TYPE_ENABLED ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         mparams.image_min_tokens = params.image_min_tokens;
         mparams.image_max_tokens = params.image_max_tokens;
         mparams.kq_type          = ggml_type_from_str(params.mtmd_kq_type);
@@ -194,6 +194,12 @@ struct mtmd_cli_context {
         if (!ctx_vision.get()) {
             LOG_ERR("Failed to load vision model from %s\n", clip_path);
             exit(1);
+        }
+
+        // non-causal: whole image must fit in one ubatch
+        if (mtmd_decode_use_non_causal(ctx_vision.get()) && mtmd_get_image_max_tokens(ctx_vision.get()) > params.n_ubatch) {
+            LOG_WRN("%s: capping image tokens to n_ubatch (%d)\n", __func__, params.n_ubatch);
+            mtmd_set_image_max_tokens(ctx_vision.get(), params.n_ubatch);
         }
     }
 
@@ -264,6 +270,7 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg, bool add_
 
     mtmd_input_text text;
     text.text          = formatted_chat.prompt.c_str();
+    text.text_len      = formatted_chat.prompt.size();
     text.add_special   = add_bos;
     text.parse_special = true;
 

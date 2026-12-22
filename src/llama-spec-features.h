@@ -21,12 +21,16 @@ struct llama_spec_feature_row_view {
 struct llama_spec_feature_view {
     llama_spec_feature_kind kind = LLAMA_SPEC_FEATURE_NONE;
     int32_t width = 0;
+    // Non-null only when it backs every row in the same order as rows.
+    const float * packed_data = nullptr;
     std::vector<llama_spec_feature_row_view> rows;
 };
 
 #include "llama-spec-features-dflash.h"
 
 uint32_t llama_mtp_state_n_embd(const struct llama_context * ctx);
+
+bool llama_model_share_qwen4exp_mtp_tensors(struct llama_model * draft_model, const struct llama_model * target_model);
 
 bool llama_set_draft_input_hidden_state_copy(
         struct llama_context * ctx,

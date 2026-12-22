@@ -10,6 +10,7 @@
 #pragma once
 
 #include "iqk/iqk_config.h"
+#include "iqk/iqk_flash_impl.h"
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
 
@@ -29,6 +30,30 @@
 #include "ggml-common.h"
 
 // clang-format off
+
+inline float IQKRelBias::dot(const float * row, int distance) const {
+    const float * weight = w + size_t(distance)*kd;
+    if (kd%4 == 0) {
+#ifdef __AVX2__
+        auto sum = _mm_setzero_ps();
+        for (int d = 0; d < kd; d += 4) {
+            sum = _mm_fmadd_ps(_mm_loadu_ps(row + d), _mm_loadu_ps(weight + d), sum);
+        }
+        return hsum_float_4(sum);
+#else
+        auto sum = vdupq_n_f32(0.0f);
+        for (int d = 0; d < kd; d += 4) {
+            sum = vfmaq_f32(sum, vld1q_f32(row + d), vld1q_f32(weight + d));
+        }
+        return vaddvq_f32(sum);
+#endif
+    }
+    float sum = 0.0f;
+    for (int d = 0; d < kd; ++d) {
+        sum += row[d] * weight[d];
+    }
+    return sum;
+}
 
 namespace {
 
@@ -65,6 +90,163 @@ struct BaseHelper {
 
 };
 
+#ifdef __AVX512F__
+struct F16Data_AVX512 {
+    using Data = __m512;
+    constexpr static int block_size = 16;
+    //constexpr static int num_registers = 32;
+    //constexpr static int q_step = 8;
+    static inline Data zero() { return _mm512_setzero_ps(); }
+    static inline Data load(const char * ptr, int i) { return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)ptr + i)); }
+    static inline Data set1(float val) { return _mm512_set1_ps(val); }
+    static inline Data mul(Data v1, Data v2) { return _mm512_mul_ps(v1, v2); }
+    static inline Data sub(Data v1, Data v2) { return _mm512_sub_ps(v1, v2); }
+    static inline Data load(const float * ptr) { return _mm512_loadu_ps(ptr); }
+    static inline void store(float * ptr, Data data) { _mm512_storeu_ps(ptr, data); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, v2, prev); }
+    static inline float reduce_max(Data data) { return _mm512_reduce_max_ps(data); }
+    static inline float reduce_add(Data data) { return _mm512_reduce_add_ps(data); }
+    static inline Data max(Data v1, Data v2) { return _mm512_max_ps(v1, v2); }
+    static inline Data add(Data v1, Data v2) { return _mm512_add_ps(v1, v2); }
+    static inline Data set4(const float * ptr) {
+        auto v128 = _mm_loadu_ps(ptr);
+        auto v256 = _mm256_set_m128(v128, v128);
+        return _mm512_insertf32x8(_mm512_castps256_ps512(v256), v256, 1);
+    }
+    static inline void set4(const float * ptr, Data * vs) {
+        auto v = set4(ptr);
+        vs[0] = _mm512_shuffle_ps(v, v, 0x00);
+        vs[1] = _mm512_shuffle_ps(v, v, 0x55);
+        vs[2] = _mm512_shuffle_ps(v, v, 0xaa);
+        vs[3] = _mm512_shuffle_ps(v, v, 0xff);
+    }
+    static inline Data fmadd_lane0(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0x00), prev); }
+    static inline Data fmadd_lane1(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0x55), prev); }
+    static inline Data fmadd_lane2(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0xaa), prev); }
+    static inline Data fmadd_lane3(Data prev, Data v1, Data v2) { return _mm512_fmadd_ps(v1, _mm512_shuffle_ps(v2, v2, 0xff), prev); }
+};
+#endif
+
+#ifdef __AVX2__
+struct F16Data_AVX2 {
+    using Data = __m256;
+    constexpr static int block_size = 8;
+    //constexpr static int num_registers = 16;
+    //constexpr static int q_step = 8;
+    static inline Data zero() { return _mm256_setzero_ps(); }
+    static inline Data load(const char * ptr, int i) { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)ptr + i)); }
+    static inline Data set1(float val) { return _mm256_set1_ps(val); }
+    static inline Data mul(Data v1, Data v2) { return _mm256_mul_ps(v1, v2); }
+    static inline Data load(const float * ptr) { return _mm256_loadu_ps(ptr); }
+    static inline Data sub(Data v1, Data v2) { return _mm256_sub_ps(v1, v2); }
+    static inline void store(float * ptr, Data data) { _mm256_storeu_ps(ptr, data); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, v2, prev); }
+    static inline float reduce_max(Data data) { return hmax_float_8(data); }
+    static inline float reduce_add(Data data) { return hsum_float_8(data); }
+    static inline Data max(Data v1, Data v2) { return _mm256_max_ps(v1, v2); }
+    static inline Data add(Data v1, Data v2) { return _mm256_add_ps(v1, v2); }
+    static inline Data set4(const float * ptr) {
+        auto v128 = _mm_loadu_ps(ptr);
+        return _mm256_set_m128(v128, v128);
+    }
+    static inline void set4(const float * ptr, Data * vs) {
+        auto v = set4(ptr);
+        vs[0] = _mm256_shuffle_ps(v, v, 0x00);
+        vs[1] = _mm256_shuffle_ps(v, v, 0x55);
+        vs[2] = _mm256_shuffle_ps(v, v, 0xaa);
+        vs[3] = _mm256_shuffle_ps(v, v, 0xff);
+    }
+    static inline Data fmadd_lane0(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0x00), prev); }
+    static inline Data fmadd_lane1(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0x55), prev); }
+    static inline Data fmadd_lane2(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0xaa), prev); }
+    static inline Data fmadd_lane3(Data prev, Data v1, Data v2) { return _mm256_fmadd_ps(v1, _mm256_shuffle_ps(v2, v2, 0xff), prev); }
+};
+#endif
+
+#ifdef __aarch64__
+struct F16Data_NEON {
+    using Data = float16x8_t;
+    constexpr static int block_size = 8;
+    //constexpr static int num_registers = 32;
+    //constexpr static int q_step = 8;
+    static inline Data zero() { return vdupq_n_f16(0); }
+    static inline Data load(const char * ptr, int i) { return vld1q_f16((const float16_t *)ptr + block_size*i); }
+    static inline Data load(const float16_t * ptr, int i) { return vld1q_f16(ptr + block_size*i); }
+    static inline Data load(const float16_t * ptr) { return vld1q_f16(ptr); }
+    static inline Data load(const float * ptr) {
+        auto val1 = vld1q_f32(ptr);
+        auto val2 = vld1q_f32(ptr+4);
+        return vcombine_f16(vcvt_f16_f32(val1), vcvt_f16_f32(val2));
+    }
+    static inline Data set1(float val) { return vdupq_n_f16(val); }
+    static inline Data mul(Data v1, Data v2) { return vmulq_f16(v1, v2); }
+    static inline Data sub(Data v1, Data v2) { return vsubq_f16(v1, v2); }
+    static inline void store(float * ptr, Data data) {
+        vst1q_f32(ptr+0, vcvt_f32_f16(vget_low_f16(data)));
+        vst1q_f32(ptr+4, vcvt_f32_f16(vget_high_f16(data)));
+    }
+    static inline void store(float16_t * ptr, Data data) { vst1q_f16(ptr, data); }
+    static inline void store(float * ptr, float32x4_t data) { vst1q_f32(ptr, data); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return vfmaq_f16(prev, v1, v2); }
+    static inline float reduce_max(Data data) { return vmaxvq_f16(data); }
+    static inline float reduce_add(Data data) {
+        auto sum = vadd_f16(vget_low_f16(data), vget_high_f16(data));
+        return vaddvq_f32(vcvt_f32_f16(sum));
+    }
+    static inline Data max(Data v1, Data v2) { return vmaxq_f16(v1, v2); }
+    static inline Data add(Data v1, Data v2) { return vaddq_f16(v1, v2); }
+    static inline float16x4_t set4(const float * ptr) {
+        auto val32 = vld1q_f32(ptr);
+        return vcvt_f16_f32(val32);
+    }
+    static inline Data fmadd_lane0(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 0); }
+    static inline Data fmadd_lane1(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 1); }
+    static inline Data fmadd_lane2(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 2); }
+    static inline Data fmadd_lane3(Data prev, Data v1, float16x4_t v2) { return vfmaq_lane_f16(prev, v1, v2, 3); }
+};
+#endif
+
+template <typename BaseData>
+struct F16Helper final : public BaseData {
+    constexpr static int block_size = BaseData::block_size;
+    using Data = typename BaseData::Data;
+    template <int k_step> static inline float reduce_max(const Data * data) {
+        return reduce_T<k_step, &BaseData::max, &BaseData::reduce_max>(data);
+    }
+    template <int k_step> static inline float reduce_add(const Data * data) {
+        return reduce_T<k_step, &BaseData::add, &BaseData::reduce_add>(data);
+    }
+    template <int k_step, Data (*Op_combine)(Data, Data), float (*Op)(Data)>
+    static float reduce_T(const Data * data) {
+        float result;
+        if constexpr (k_step/block_size == 1) {
+            result = Op(data[0]);
+        }
+        else if constexpr (k_step/block_size == 2) {
+            result = Op(Op_combine(data[0], data[1]));
+        }
+        else {
+            auto vmax = Op_combine(data[0], data[1]);
+            for (int l = 2; l < k_step/block_size; ++l) vmax = Op_combine(vmax, data[l]);
+            result = Op(vmax);
+        }
+        return result;
+    }
+};
+
+#ifdef __AVX2__
+    #ifdef __AVX512F__
+    using F16 = F16Helper<F16Data_AVX512>;
+    using F16S = F16Helper<F16Data_AVX2>;
+    #else
+    using F16 = F16Helper<F16Data_AVX2>;
+    #endif
+#endif
+#ifdef __aarch64__
+using F16 = F16Helper<F16Data_NEON>;
+#endif
+
+/*
 struct F16 {
 #ifdef __AVX512F__
     using Data = __m512;
@@ -194,17 +376,19 @@ struct F16 {
         return result;
     }
 };
+*/
 
 struct HelperF16 final : public BaseHelper {
     using Base = BaseHelper;
     HelperF16(const char * data, int stride) : Base(data, stride) {}
 
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         //auto dr = (const ggml_half *)Base::lblock(l1);
         auto dr = Base::lblock(l1);
         v1 = F16::load(dr, i + 0);
         v2 = F16::load(dr, i + 1);
     }
+    inline typename F16::Data load(int l, int i) const { return F16::load(Base::lblock(l), i); }
 };
 
 template <int D> struct block_q8_KV {
@@ -212,6 +396,21 @@ template <int D> struct block_q8_KV {
     int   s;
     int8_t qs[D];
 };
+
+#ifdef __AVX512F__
+struct HelperF16S final : public BaseHelper {
+    using Base = BaseHelper;
+    HelperF16S(const char * data, int stride) : Base(data, stride) {}
+
+    inline void load(int l1, int i, typename F16S::Data& v1, typename F16S::Data& v2) const {
+        //auto dr = (const ggml_half *)Base::lblock(l1);
+        auto dr = Base::lblock(l1);
+        v1 = F16S::load(dr, i + 0);
+        v2 = F16S::load(dr, i + 1);
+    }
+    inline typename F16S::Data load(int l, int i) const { return F16S::load(Base::lblock(l), i); }
+};
+#endif
 
 template <int D>
 struct HelperQ8KV final : public BaseHelper {
@@ -222,7 +421,7 @@ struct HelperQ8KV final : public BaseHelper {
     HelperQ8KV(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         auto q8 = (const block_q8_KV<D> *)Base::lblock(l1);
 #ifdef __aarch64__
         auto vd = F16::set1(q8->d);
@@ -256,7 +455,7 @@ struct HelperQ80 final : public BaseHelper {
     HelperQ80(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q8_0 *)Base::lblock(l1) + j/QK8_0;
 #ifdef __aarch64__
@@ -547,11 +746,11 @@ struct HelperQ40 final : public BaseHelper {
     HelperQ40(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q4_0 *)Base::lblock(l1) + j/QK4_0;
 #ifdef __aarch64__
-        auto vd = F16::set1(*(const float16_t *)&dl->d);
+        auto vd = vld1q_dup_f16((const float16_t *)&dl->d);
         auto q  = vld1q_u8(dl->qs);
         q = j%QK4_0 ? vshrq_n_u8(q, 4) : vandq_u8(q, mask);
         q = vaddq_s8(q, m8);
@@ -585,18 +784,23 @@ struct HelperQ40 final : public BaseHelper {
 
 struct HelperQ41 final : public BaseHelper {
     using Base = BaseHelper;
-    using block_q8 = block_q8_2;
     constexpr static ggml_type type = GGML_TYPE_Q4_1;
+#ifdef __aarch64__
+    using block_q8 = block_q8_1;
+    constexpr static int block_size_q = QK8_1;
+#else
+    using block_q8 = block_q8_2;
     constexpr static int block_size_q = QK8_2;
+#endif
     HelperQ41(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q4_1 *)Base::lblock(l1) + j/QK4_1;
 #ifdef __aarch64__
-        auto vd = F16::set1(*(const float16_t *)&dl->d);
-        auto vm = F16::set1(*(const float16_t *)&dl->m);
+        auto vd = vld1q_dup_f16((const float16_t *)&dl->d);
+        auto vm = vld1q_dup_f16((const float16_t *)&dl->m);
         auto q  = vld1q_u8(dl->qs);
         q = (j%QK4_1) ? vshrq_n_u8(q, 4) : vandq_u8(q, mask);
         v1 = vfmaq_f16(vm, vd, vcvtq_f16_u16(vmovl_u8(vget_low_u8(q))));
@@ -640,11 +844,11 @@ struct HelperIQ4nl final : public BaseHelper {
 #endif
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_iq4_nl *)Base::lblock(l1) + j/QK4_0;
 #ifdef __aarch64__
-        auto vd = F16::set1(*(const float16_t *)&dl->d);
+        auto vd = vld1q_dup_f16((const float16_t *)&dl->d);
         auto q  = vld1q_u8(dl->qs);
         q = j%QK4_0 ? vshrq_n_u8(q, 4) : vandq_u8(q, mask);
         q = vqtbl1q_s8(values, q);
@@ -689,7 +893,7 @@ struct HelperQ60 final : public BaseHelper {
     HelperQ60(const char * data, int stride) : Base(data, stride) {}
 
     // Needed for v * softmax(k * q)
-    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+    inline void load(int l1, int i, typename F16::Data& v1, typename F16::Data& v2) const {
         int j = F16::block_size*i;
         auto dl = (const block_q6_0 *)Base::lblock(l1) + j/QK6_0;
 #ifdef __aarch64__
@@ -742,18 +946,30 @@ template <int q_step_in, int k_step_in>
 struct FlashMS {
     constexpr static int q_step = q_step_in;
     constexpr static int k_step = k_step_in;
-// Something goes wrong when storing and manipulating K*Q as fp16.
-// It works for some models (e.g., Gemma-2), but not for others (e.g., LLaMA-3.1-8B).
-// As I wasn't able to find where we lose precision, let's comment this out
-// for now and do the K*Q part in fp32.
-//#ifdef __aarch64__
-//    using cache_t = float16_t;
-//#else
-//    using cache_t = float;
-//#endif
+
     using cache_t = float;
 
-    FlashMS(float scale, float softcap) : vscale(F16::set1(scale)), softcap(softcap), h_inf(GGML_FP32_TO_FP16(-INFINITY)) {}
+    FlashMS(float scale, float softcap, IQKRelBias * bias) : bias(bias), vscale(F16::set1(scale)), softcap(softcap), h_inf(GGML_FP32_TO_FP16(-INFINITY)) {}
+
+    inline void load_bias(int j, float * values) const {
+        if (!bias) return;
+        const float * row = bias->rs + j*bias->row_stride;
+        const int32_t q = bias->pos_q[j*bias->pos_q_stride];
+        const float tail = bias->dot(row, bias->last);
+        for (int i = 0; i < k_step; ++i) {
+            const int32_t k = bias->pos_k[bias->key_offset + i];
+            const uint32_t delta = uint32_t(q) - uint32_t(k);
+            values[i] = q >= k && delta < bias->last ? bias->dot(row, delta) : tail;
+        }
+    }
+
+    inline void advance_rows(int step) {
+        if (bias) bias->advance_rows(step);
+    }
+
+    inline void set_key_block(int offset) {
+        if (bias) bias->key_offset = offset;
+    }
 
     inline void init_qstep() {
         for (int j = 0; j < q_step; ++j) {
@@ -794,7 +1010,7 @@ struct FlashMS {
         S[j] += vaddvq_f32(vsum);
     }
 #else
-    inline void update_S(int j, F16::Data * vk) {
+    inline void update_S(int j, typename F16::Data * vk) {
         auto vm = F16::set1(M[j]);
         for (int l = 0; l < k_step/F16::block_size; ++l) {
             vk[l] = v_expf(F16::sub(vk[l], vm));
@@ -846,21 +1062,33 @@ struct FlashMS {
         return vmaxvq_f32(vmax);
     }
     inline float load_apply_mask_and_scale(int j, float32x4_t * vk, const char * mask) {
-        auto vzero = vdupq_n_f16(0);
-        auto vinf  = vdupq_n_f32(-INFINITY);
-        for (int l = 0; l < k_step/8; ++l) {
-            auto vm = vceqq_f16(vzero, vld1q_f16((const float16_t *)mask + 8*l));
-            auto vm1 = vzip1q_u16(vm, vm);
-            auto vm2 = vzip2q_u16(vm, vm);
-            auto kq  = vld1q_f32_x2(cache + k_step*j + 8*l);
-            vk[2*l+0] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[0]), vm1),
-                                                        vbicq_u32(vreinterpretq_u32_f32(vinf), vm1)));
-            vk[2*l+1] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[1]), vm2),
-                                                        vbicq_u32(vreinterpretq_u32_f32(vinf), vm2)));
+        if (bias) {
+            load_and_scale(j, vk);
+            float values[k_step];
+            load_bias(j, values);
+            auto vmax = vdupq_n_f32(-INFINITY);
+            for (int l = 0; l < k_step/4; ++l) {
+                auto visible = vceqzq_f32(vcvt_f32_f16(vld1_f16((const float16_t *)mask + 4*l)));
+                vk[l] = vbslq_f32(visible, vaddq_f32(vk[l], vld1q_f32(values + 4*l)), vdupq_n_f32(-INFINITY));
+                vmax = vmaxq_f32(vmax, vk[l]);
+            }
+            return vmaxvq_f32(vmax);
         }
+        auto vinf  = vdupq_n_f32(-INFINITY);
         float32x4_t vmax = vdupq_n_f32(-INFINITY);
         auto vscale32 = vcvt_f32_f16(vget_low_f16(vscale));
         if (softcap <= 0.0f) {
+            auto vzero = vdupq_n_f16(0);
+            for (int l = 0; l < k_step/8; ++l) {
+                auto vm = vceqq_f16(vzero, vld1q_f16((const float16_t *)mask + 8*l));
+                auto vm1 = vzip1q_u16(vm, vm);
+                auto vm2 = vzip2q_u16(vm, vm);
+                auto kq  = vld1q_f32_x2(cache + k_step*j + 8*l);
+                vk[2*l+0] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[0]), vm1),
+                                                            vbicq_u32(vreinterpretq_u32_f32(vinf), vm1)));
+                vk[2*l+1] = vreinterpretq_f32_u32(vorrq_u32(vandq_u32(vreinterpretq_u32_f32(kq.val[1]), vm2),
+                                                            vbicq_u32(vreinterpretq_u32_f32(vinf), vm2)));
+            }
             for (int l = 0; l < k_step/4; ++l) {
                 vk[l] = vmulq_f32(vscale32, vk[l]);
                 vmax = vmaxq_f32(vmax, vk[l]);
@@ -868,15 +1096,16 @@ struct FlashMS {
         } else {
             auto v_softcap = vdupq_n_f32(softcap);
             for (int l = 0; l < k_step/4; ++l) {
-                vk[l] = vmulq_f32(vscale32, vk[l]);
-                vk[l] = vmulq_f32(v_softcap, v_tanh(vk[l]));
+                auto visible = vceqzq_f32(vcvt_f32_f16(vld1_f16((const float16_t *)mask + 4*l)));
+                auto kq = vmulq_f32(v_softcap, v_tanh(vmulq_f32(vscale32, vld1q_f32(cache + k_step*j + 4*l))));
+                vk[l] = vbslq_f32(visible, kq, vinf);
                 vmax = vmaxq_f32(vmax, vk[l]);
             }
         }
         return vmaxvq_f32(vmax);
     }
 #else
-    inline float load_and_scale(int j, F16::Data * vk) {
+    inline float load_and_scale(int j, typename F16::Data * vk) {
         if (softcap <= 0.0f) {
             for (int l = 0; l < k_step/F16::block_size; ++l) vk[l] = F16::mul(vscale, F16::load(cache + k_step*j + F16::block_size*l));
         } else {
@@ -905,7 +1134,17 @@ struct FlashMS {
         return _mm512_or_ps(_mm512_and_ps(mf, val), _mm512_andnot_ps(mf, vinf));
     }
 #endif
-    inline float load_apply_mask_and_scale(int j, F16::Data * vk, const char * mask) {
+    inline float load_apply_mask_and_scale(int j, typename F16::Data * vk, const char * mask) {
+        if (bias) {
+            load_and_scale(j, vk);
+            float values[k_step];
+            load_bias(j, values);
+            for (int l = 0; l < k_step/F16::block_size; ++l) {
+                auto val = F16::add(vk[l], F16::load(values + F16::block_size*l));
+                vk[l] = apply_mask(l, mask, val, F16::set1(-INFINITY));
+            }
+            return F16::reduce_max<k_step>(vk);
+        }
 #ifdef HAVE_FANCY_SIMD
         auto vzero = _mm256_set1_epi16(0);
         auto vinf  = _mm512_set1_ps(-INFINITY);
@@ -923,14 +1162,17 @@ struct FlashMS {
         }
 #else
         auto vinf  = F16::set1(-INFINITY);
-        for (int l = 0; l < k_step/F16::block_size; ++l) {
-            vk[l] = apply_mask(l, mask, F16::load(cache + k_step*j + F16::block_size*l), vinf);
-        }
         if (softcap <= 0) {
+            for (int l = 0; l < k_step/F16::block_size; ++l) {
+                vk[l] = apply_mask(l, mask, F16::load(cache + k_step*j + F16::block_size*l), vinf);
+            }
             for (int l = 0; l < k_step/F16::block_size; ++l) vk[l] = F16::mul(vscale, vk[l]);
         } else {
             auto v_softcap = F16::set1(softcap);
-            for (int l = 0; l < k_step/F16::block_size; ++l) vk[l] = F16::mul(v_softcap, v_tanh(F16::mul(vscale, vk[l])));
+            for (int l = 0; l < k_step/F16::block_size; ++l) {
+                auto val = F16::load(cache + k_step*j + F16::block_size*l);
+                vk[l] = apply_mask(l, mask, F16::mul(v_softcap, v_tanh(F16::mul(vscale, val))), vinf);
+            }
         }
 #endif
         return F16::reduce_max<k_step>(vk);
@@ -949,41 +1191,61 @@ struct FlashMS {
         if (M[j] > -INFINITY) update_S(j, vk);
     }
 #else
-    inline void update_M_S(int j, F16::Data * vk) {
+    inline void update_M_S(int j, typename F16::Data * vk) {
         float smax = load_and_scale(j, vk);
         update_M(j, smax);
         if (M[j] > -INFINITY) update_S(j, vk);
     }
-    inline void update_M_S(int j, F16::Data * vk, const char * mask) {
+    inline void update_M_S(int j, typename F16::Data * vk, const char * mask) {
         float smax = load_apply_mask_and_scale(j, vk, mask);
         update_M(j, smax);
         if (M[j] > -INFINITY) update_S(j, vk);
     }
 #endif
 
+    IQKRelBias * bias;
     cache_t cache[q_step*k_step];
     float S[q_step], M[q_step];
     int need_scaling[q_step];
     float vms[q_step];
-    const F16::Data vscale;
+    const typename F16::Data vscale;
     const float  softcap;
     const ggml_half h_inf;
 
 };
 
-template <int D, int q_step, int k_step>
+#ifdef __aarch64__
+struct F32 {
+    using Data = float32x4_t;
+    constexpr static int block_size = 4;
+    static inline Data zero() { return vdupq_n_f32(0); }
+    static inline Data load(const float * ptr) { return vld1q_f32(ptr); }
+    static inline void store(float * ptr, Data data) { vst1q_f32(ptr, data); }
+    static inline Data set1(float val) { return vdupq_n_f32(val); }
+    static inline Data mul(Data v1, Data v2) { return vmulq_f32(v1, v2); }
+    static inline Data fmadd(Data prev, Data v1, Data v2) { return vfmaq_f32(prev, v1, v2); }
+    static inline float32x4_t set4(const float * ptr) { return vld1q_f32(ptr); }
+    static inline Data fmadd_lane0(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 0); }
+    static inline Data fmadd_lane1(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 1); }
+    static inline Data fmadd_lane2(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 2); }
+    static inline Data fmadd_lane3(Data prev, Data v1, float32x4_t v2) { return vfmaq_laneq_f32(prev, v1, v2, 3); }
+};
+#endif
+
+template <int D, int q_step, int k_step, typename F16 = ::F16>
 struct FlashQKV {
 
 #ifdef __aarch64__
-    using qkv_cache_t = float16_t;
+    using qkv_cache_t = std::conditional_t<std::is_same_v<F16, ::F16>, float16_t, float>;
 #else
     using qkv_cache_t = float;
 #endif
 
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv_1(const VHelper& vh, const FMS& fms) {
+        constexpr int n_step = D/F16::block_size;
         static_assert(q_step == FMS::q_step);
-        F16::Data vq[D/F16::block_size];
+        typename F16::Data vq[D/F16::block_size];
         if (fms.need_scaling[0] == 2) {
             for (int i = 0; i < D/F16::block_size; ++i) vq[i] = F16::zero();
         } else {
@@ -993,25 +1255,37 @@ struct FlashQKV {
                 for (int i = 0; i < D/F16::block_size; ++i) vq[i] = F16::mul(vms, vq[i]);
             }
         }
-        F16::Data v0, v1;
+        typename F16::Data v0, v1;
         for (int l = 0; l < k_step; l += 4) {
             auto vs0 = F16::set1(fms.cache[l + 0]);
             auto vs1 = F16::set1(fms.cache[l + 1]);
             auto vs2 = F16::set1(fms.cache[l + 2]);
             auto vs3 = F16::set1(fms.cache[l + 3]);
-            for (int i = 0; i < D/F16::block_size; i += 2) {
-                vh.load(l+0, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs0);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs0);
-                vh.load(l+1, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs1);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs1);
-                vh.load(l+2, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs2);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs2);
-                vh.load(l+3, i, v0, v1);
-                vq[i+0] = F16::fmadd(vq[i+0], v0, vs3);
-                vq[i+1] = F16::fmadd(vq[i+1], v1, vs3);
+            for (int i = 0; i < n_step/2; ++i) {
+                vh.load(l+0, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs0);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs0);
+                vh.load(l+1, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs1);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs1);
+                vh.load(l+2, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs2);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs2);
+                vh.load(l+3, 2*i, v0, v1);
+                vq[2*i+0] = F16::fmadd(vq[2*i+0], v0, vs3);
+                vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs3);
+            }
+            if constexpr (2*(n_step/2) < n_step) {
+                static_assert(std::is_same_v<VHelper, HelperF16>);
+                constexpr int last = n_step - 1;
+                v0 = vh.load(l+0, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs0);
+                v0 = vh.load(l+1, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs1);
+                v0 = vh.load(l+2, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs2);
+                v0 = vh.load(l+3, last);
+                vq[last] = F16::fmadd(vq[last], v0, vs3);
             }
         }
         for (int i = 0; i < D/F16::block_size; ++i) F16::store(qkv_cache + F16::block_size*i, vq[i]);
@@ -1022,6 +1296,7 @@ struct FlashQKV {
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv(const VHelper& vh, const FMS& fms) {
         static_assert(q_step == FMS::q_step);
+        constexpr int n_step = D/F16::block_size;
         if constexpr (q_step == 1) {
             accumulate_qkv_1(vh, fms);
             return;
@@ -1039,9 +1314,9 @@ struct FlashQKV {
             }
         }
 #ifdef __AVX512F__
-        if constexpr ((D/F16::block_size)%4 == 0) {
-            F16::Data v[16];
-            F16::Data vs[4];
+        if constexpr (n_step%4 == 0) {
+            typename F16::Data v[16];
+            typename F16::Data vs[4];
             for (int i = 0; i < D/F16::block_size; i += 4) {
                 for (int l = 0; l < k_step; l += 4) {
                     for (int k = 0; k < 4; ++k) {
@@ -1071,11 +1346,12 @@ struct FlashQKV {
             return;
         }
 #endif
-        F16::Data v[8];
+        typename F16::Data v[8];
 #ifdef __AVX2__
-        F16::Data vs[4];
+        typename F16::Data vs[4];
 #endif
-        for (int i = 0; i < D/F16::block_size; i += 2) {
+        for (int ii = 0; ii < n_step/2; ++ii) {
+            int i = 2*ii;
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);
                 vh.load(l+1, i, v[1], v[5]);
@@ -1107,16 +1383,44 @@ struct FlashQKV {
                 }
             }
         }
+        if constexpr (2*(n_step/2) < n_step) {
+            static_assert(std::is_same_v<VHelper, HelperF16>);
+            constexpr int last = n_step - 1;
+            for (int l = 0; l < k_step; l += 4) {
+                v[0] = vh.load(l+0, last);
+                v[1] = vh.load(l+1, last);
+                v[2] = vh.load(l+2, last);
+                v[3] = vh.load(l+3, last);
+                for (int j = 0; j < q_step; ++j) {
+                    auto R = qkv_cache + D*j;
+                    auto s = F16::load(R + F16::block_size*last);
+#ifdef __AVX2__
+                    F16::set4(fms.cache + k_step*j + l, vs);
+                    for (int k = 0; k < 4; ++k) {
+                        s = F16::fmadd(s, v[k+0], vs[k]);
+                    }
+#else
+                    auto vs = F16::set4(fms.cache + k_step*j + l);
+                    s = F16::fmadd_lane0(s, v[0], vs);
+                    s = F16::fmadd_lane1(s, v[1], vs);
+                    s = F16::fmadd_lane2(s, v[2], vs);
+                    s = F16::fmadd_lane3(s, v[3], vs);
+#endif
+                    F16::store(R + F16::block_size*last, s);
+                }
+            }
+        }
     }
 
     template <typename VHelper, typename FMS>
     inline void accumulate_qkv(int nq1, const VHelper& vh, const FMS& fms) {
         static_assert(q_step == FMS::q_step);
+        constexpr int n_step = D/F16::block_size;
         if (nq1 == 1) {
             accumulate_qkv_1(vh, fms);
             return;
         }
-        F16::Data v[8];
+        typename F16::Data v[8];
         for (int j = 0; j < nq1; ++j) {
             auto R = qkv_cache + D*j;
             if (fms.need_scaling[j] == 2) {
@@ -1129,7 +1433,8 @@ struct FlashQKV {
                 }
             }
         }
-        for (int i = 0; i < D/F16::block_size; i += 2) {
+        for (int ii = 0; ii < n_step/2; ++ii) {
+            int i = 2*ii;
             for (int l = 0; l < k_step; l += 4) {
                 vh.load(l+0, i, v[0], v[4]);
                 vh.load(l+1, i, v[1], v[5]);
@@ -1150,6 +1455,26 @@ struct FlashQKV {
                     s2 = F16::fmadd_lane3(s2, v[7], vs);
                     F16::store(R + F16::block_size*(i+0), s1);
                     F16::store(R + F16::block_size*(i+1), s2);
+                }
+            }
+        }
+        if constexpr (2*(n_step/2) < n_step) {
+            static_assert(std::is_same_v<VHelper, HelperF16>);
+            constexpr int last = n_step - 1;
+            for (int l = 0; l < k_step; l += 4) {
+                v[0] = vh.load(l+0, last);
+                v[1] = vh.load(l+1, last);
+                v[2] = vh.load(l+2, last);
+                v[3] = vh.load(l+3, last);
+                for (int j = 0; j < nq1; ++j) {
+                    auto R = qkv_cache + D*j;
+                    auto s = F16::load(R + F16::block_size*last);
+                    auto vs = F16::set4(fms.cache + k_step*j + l);
+                    s = F16::fmadd_lane0(s, v[0], vs);
+                    s = F16::fmadd_lane1(s, v[1], vs);
+                    s = F16::fmadd_lane2(s, v[2], vs);
+                    s = F16::fmadd_lane3(s, v[3], vs);
+                    F16::store(R + F16::block_size*last, s);
                 }
             }
         }
@@ -1254,7 +1579,7 @@ struct FlashQKV {
 
 template <int D, int q_step, int k_step>
 struct FlashQKfp32 {
-    static_assert(D%F16::block_size == 0 && D <= 576);
+    //static_assert(D%F16::block_size == 0 && D <= 576);
     static_assert(k_step%F16::block_size == 0);
     static_assert(q_step <= 4 || q_step%4 == 0);
 
@@ -1268,7 +1593,7 @@ struct FlashQKfp32 {
         DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
         iqk_gemm_default_floats(D, q_step, kh.block, kh.stride, info, k_step);
 #ifdef __AVX2__
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
 #else
         float32x4_t vk[k_step/4];
 #endif
@@ -1287,7 +1612,7 @@ struct FlashQKfp32 {
         DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(q_float), 0, 1, nullptr};
         iqk_gemm_default_floats(D, nq, kh.block, kh.stride, info, k_step);
 #ifdef __AVX2__
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
 #else
         float32x4_t vk[k_step/4];
 #endif
@@ -1316,7 +1641,7 @@ struct FlashQKfp32 {
             const block_q8 * q, const char * mask, FlashMS<q_step, k_step>& fms) {
         // As far as I can tell, this static assert is a remnant of the times where the matrix multiplications were done inline
         // here with bespoke kernels instead of just using the regular mat mul kernels. But, just in case, leaving it in place
-        // but commneted out.
+        // but commented out.
         //constexpr int kMaxQ = 8;
         //static_assert(q_step < kMaxQ || q_step%kMaxQ == 0);
         DataInfo info{fms.cache, (const char *)q, k_step, (D/KHelper::block_size_q)*sizeof(block_q8), 0, 1, nullptr};
@@ -1332,7 +1657,7 @@ struct FlashQKfp32 {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
 #else
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
         for (int j = 0; j < q_step; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -1356,7 +1681,7 @@ struct FlashQKfp32 {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
 #else
-        F16::Data vk[k_step/F16::block_size];
+        typename F16::Data vk[k_step/F16::block_size];
         for (int j = 0; j < nq; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -1364,10 +1689,51 @@ struct FlashQKfp32 {
     }
 };
 
-template <int Dk, int Dv, int q_step, int k_step, typename KHelper, typename VHelper, typename KQHelper>
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16)
+template <int D, int step>
+struct HelperBF16 final : public BaseHelper {
+    HelperBF16(const char * data, int stride) : BaseHelper(data, stride) {}
+    inline void load(int l1, int i, float32x4_t& v1, float32x4_t& v2) const {
+        auto x = vld1q_u16((const uint16_t *)lblock(l1) + 4*i);
+        v1 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(x), 16));
+        v2 = vreinterpretq_f32_u32(vshll_high_n_u16(x, 16));
+    }
+};
+
+template <int D, int q_step, int k_step>
+struct FlashQKbf16 {
+    static inline void convert(int nq, int stride_q, const float * q, float16_t * q_bf16) {
+        auto y = (bfloat16_t *)q_bf16;
+        for (int i = 0; i < nq; ++i) {
+            for (int j = 0; j < D; j += 8) {
+                vst1q_bf16(y + j, vcvtq_high_bf16_f32(vcvtq_low_bf16_f32(vld1q_f32(q + j)), vld1q_f32(q + j + 4)));
+            }
+            q += stride_q;
+            y += D;
+        }
+    }
+    template <typename KHelper>
+    static inline void multiply_mask_kq(const KHelper& kh, int stride_q, int stride_m, const float16_t * q, const char * mask,
+            FlashMS<q_step, k_step>& fms) {
+        multiply_mask_kq(q_step, kh, stride_q, stride_m, q, mask, fms);
+    }
+    template <typename KHelper>
+    static inline void multiply_mask_kq(int nq, const KHelper& kh, int stride_q, int stride_m, const float16_t * q, const char * mask,
+            FlashMS<q_step, k_step>& fms) {
+        DataInfo info{fms.cache, (const char *)q, k_step, stride_q*sizeof(uint16_t), 0, 1, nullptr};
+        iqk_gemm_bf16_fa(D, nq, kh.block, kh.stride, info, k_step);
+        float32x4_t vk[k_step/4];
+        for (int j = 0; j < nq; ++j) {
+            fms.update_M_S(j, vk, mask + stride_m*j);
+        }
+    }
+};
+#endif
+
+template <int Dk, int Dv, int q_step, int k_step, typename KHelper, typename VHelper, typename KQHelper, typename VF = F16>
 void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
         FlashMS<q_step, k_step>& fms,
-        FlashQKV<Dv, q_step, k_step>& fqkv,
+        FlashQKV<Dv, q_step, k_step, VF>& fqkv,
         const float * q, const char * mask, float * qkv,
         const float * sinkf, int sink_stride, float * M, float * S) {
 #ifdef __aarch64__
@@ -1384,6 +1750,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         auto mr = mask;
         int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
         for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+            fms.set_key_block(k1*k_step);
 #ifdef __aarch64__
             KQHelper::multiply_mask_kq(kh, Dk, stride_m, q_f16, mr, fms);
 #else
@@ -1397,6 +1764,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
         fqkv.normalize_and_store(fms, stride_qkv, qkv, sinkf, sink_stride, M, S);
 
         q    += q_step*stride_q;
+        fms.advance_rows(q_step);
         mask += q_step*stride_m;
         qkv  += q_step*stride_qkv;
         if (M && S) { M += q_step; S += q_step; }
@@ -1412,6 +1780,7 @@ void compute_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, in
 #endif
         auto mr = mask;
         for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+            fms.set_key_block(k1*k_step);
 #ifdef __aarch64__
             KQHelper::multiply_mask_kq(n_left, kh, Dk, stride_m, q_f16, mr, fms);
 #else
@@ -1447,6 +1816,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
             auto mr = mask;
             int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
             for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+                fms.set_key_block(k1*k_step);
                 HelperQ80R8<Dk>::repack(k_step, kh.block, kh.stride, q8r8);
                 KQHelper::mul_mask_kq(khr8, stride_m, q8r, mr, fms);
                 fqkv.accumulate_qkv(vh, fms);
@@ -1454,6 +1824,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
                 vh.next_block(k_step);
                 mr += k_step*sizeof(ggml_half);
             }
+            fms.advance_rows(q_step);
             fqkv.normalize_and_store(fms, stride_qkv, qkv, sinkf, sink_stride, M, S);
             return;
         }
@@ -1475,6 +1846,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         auto mr = mask;
         int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
         for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+            fms.set_key_block(k1*k_step);
 #if FA_TIMING
             t1 = Perf::cur_time();
             KQHelper::mul_mask_kq(kh, stride_m, q8, mr, fms);
@@ -1499,6 +1871,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
 #endif
 
         q    += q_step*stride_q;
+        fms.advance_rows(q_step);
         mask += q_step*stride_m;
         qkv  += q_step*stride_qkv;
         if (M && S) { M += q_step; S += q_step; }
@@ -1512,6 +1885,7 @@ void compute_helper_q(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, 
         HelperQ80::convert<Dk>(n_left, stride_q, q, q8);
         auto mr = mask;
         for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+            fms.set_key_block(k1*k_step);
             KQHelper::mul_mask_kq(n_left, kh, stride_m, q8, mr, fms);
             fqkv.accumulate_qkv(n_left, vh, fms);
             kh.next_block(k_step);
@@ -1543,12 +1917,12 @@ char * get_q_storage(size_t size) {
 // q_step-1 versions of these functions for us, which I though was too much with q_step = 8.
 template <int Dk, int Dv, int q_step, int k_step>
 struct FlashAttn {
-    static_assert(Dk%F16::block_size == 0 && Dk <= 576);
-    static_assert(Dv%F16::block_size == 0 && Dv <= 512);
+    //static_assert(Dk%F16::block_size == 0 && Dk <= 576);
+    //static_assert(Dv%F16::block_size == 0 && Dv <= 512);
     static_assert(k_step%F16::block_size == 0);
     static_assert(q_step <= 4 || q_step%4 == 0);
 
-    FlashAttn(float scale, float softcap, const float * sinkf, int sink_stride) : fms(scale, softcap),
+    FlashAttn(float scale, float softcap, const float * sinkf, int sink_stride, IQKRelBias * bias = nullptr) : fms(scale, softcap, bias),
         sinkf(sinkf), sink_stride(sink_stride) {}
 
     template <typename KHelper, typename VHelper>
@@ -1607,6 +1981,20 @@ struct FlashAttn {
                         kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv, q, mask, qkv, sinkf, sink_stride, M, S, (char *)q8);
             }
         }
+#if defined(__aarch64__) && defined(__ARM_FEATURE_BF16)
+        else if constexpr (std::is_same_v<KHelper, HelperBF16<Dk, k_step>>) {
+            FlashQKV<Dv, q_step, k_step, F32> fqkv32;
+            compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKbf16<Dk, q_step, k_step>, F32>(
+                    kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv32, q, mask, qkv, sinkf, sink_stride, M, S);
+        }
+#endif
+#if defined(__AVX512F__)
+        else if constexpr (std::is_same_v<VHelper, HelperF16S>) {
+            FlashQKV<Dv, q_step, k_step, F16S> fqkv16s;
+            compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKfp32<Dk, q_step, k_step>>(
+                    kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv16s, q, mask, qkv, sinkf, sink_stride, M, S);
+        }
+#endif
         else {
             compute_helper<Dk, Dv, q_step, k_step, KHelper, VHelper, FlashQKfp32<Dk, q_step, k_step>>(
                     kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, fms, fqkv, q, mask, qkv, sinkf, sink_stride, M, S);
@@ -1885,7 +2273,7 @@ struct FlashQKbf16 {
         perf.accum_nolock(1, t1);
         t1 = Perf::cur_time();
 #endif
-        F16::Data vk[k_step/16];
+        typename F16::Data vk[k_step/16];
         for (int j = 0; j < q_step; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -1913,7 +2301,7 @@ struct FlashQKbf16 {
                 }
             }
         }
-        F16::Data vk[k_step/16];
+        typename F16::Data vk[k_step/16];
         for (int j = 0; j < nq; ++j) {
             fms.update_M_S(j, vk, mask + stride_m*j);
         }
@@ -1974,7 +2362,7 @@ struct FlashAttnBF16 {
     static_assert(k_step%32 == 0);
     static_assert(q_step <= 4 || q_step%4 == 0);
 
-    FlashAttnBF16(float scale, float softcap, const float * sinkf, int sink_stride) : fms(scale, softcap), sinkf(sinkf), sink_stride(sink_stride) {}
+    FlashAttnBF16(float scale, float softcap, const float * sinkf, int sink_stride, IQKRelBias * bias = nullptr) : fms(scale, softcap, bias), sinkf(sinkf), sink_stride(sink_stride) {}
 
     template <typename KHelper, typename VHelper>
     void compute(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
@@ -1997,6 +2385,7 @@ struct FlashAttnBF16 {
             auto mr = mask;
             int nk1_eff = mask_effective_nk1(mr, q_step, stride_m, nk1, k_step);
             for (int k1 = 0; k1 < nk1_eff/k_step; ++k1) {
+                fms.set_key_block(k1*k_step);
 #if FA_TIMING
                 //t1 = Perf::cur_time();
                 FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(kh, stride_m, q_bf16, mr, fms, perf);
@@ -2021,6 +2410,7 @@ struct FlashAttnBF16 {
 #endif
 
             q    += q_step*stride_q;
+            fms.advance_rows(q_step);
             mask += q_step*stride_m;
             qkv  += q_step*stride_qkv;
             if (M && S) { M += q_step; S += q_step; }
@@ -2034,6 +2424,7 @@ struct FlashAttnBF16 {
             FlashQKbf16<Dk, q_step, k_step>::convert(n_left, stride_q, q, q_bf16);
             auto mr = mask;
             for (int k1 = 0; k1 < nk1/k_step; ++k1) {
+                fms.set_key_block(k1*k_step);
                 FlashQKbf16<Dk, q_step, k_step>::multiply_mask_kq(n_left, kh, stride_m, q_bf16, mr, fms);
                 fqkv.accumulate_qkv(n_left, vh, fms);
                 kh.next_block(k_step);
@@ -2047,7 +2438,7 @@ struct FlashAttnBF16 {
 #endif
     }
 
-    FlashMS<q_step, k_step>      fms;
+    FlashMS<q_step, k_step> fms;
     FlashQKV<Dv, q_step, k_step> fqkv;
     const float *                sinkf;
     int                          sink_stride;
@@ -2057,9 +2448,9 @@ struct FlashAttnBF16 {
 template <int Dk, int Dv, int k_step, typename KHelper, typename VHelper>
 inline void iqk_flash_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int stride_q, int stride_m, int stride_qkv,
                         const float * q, const char * mask, float scale, float softcap, float * qkv,
-                        const float * sinkf, int sink_stride, float * M, float * S) {
+                        const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias * bias = nullptr) {
 
-    auto update = [&nq1, &mask, &q, &qkv, &M, &S, stride_q, stride_m, stride_qkv, &sinkf, sink_stride] (int n) {
+    auto update = [&nq1, &mask, &q, &qkv, &M, &S, stride_q, stride_m, stride_qkv, &sinkf, sink_stride, &bias] (int n) {
         nq1 -= n;
         if (nq1 == 0) return true;
         q    += n*stride_q;
@@ -2072,54 +2463,60 @@ inline void iqk_flash_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int str
     if (nk1 >= 512) {
         if (nq1 >= 128) {
             int n_step = nq1/128;
-            FlashAttn<Dk, Dv, 64, k_step> fa(scale, softcap, sinkf, sink_stride);
+            FlashAttn<Dk, Dv, 64, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
             fa.compute(kh, vh, 128*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             if (update(128*n_step)) return;
         }
         if (nq1 >= 64) {
             int n_step = nq1/64;
-            FlashAttn<Dk, Dv, 64, k_step> fa(scale, softcap, sinkf, sink_stride);
+            FlashAttn<Dk, Dv, 64, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
             fa.compute(kh, vh, 64*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             if (update(64*n_step)) return;
         }
         if (nq1 >= 32) {
             int n_step = nq1/32;
-            FlashAttn<Dk, Dv, 32, k_step> fa(scale, softcap, sinkf, sink_stride);
+            FlashAttn<Dk, Dv, 32, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
             fa.compute(kh, vh, 32*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             if (update(32*n_step)) return;
         }
         if (nq1 >= 16) {
             int n_step = nq1/16;
-            FlashAttn<Dk, Dv, 16, k_step> fa(scale, softcap, sinkf, sink_stride);
+            FlashAttn<Dk, Dv, 16, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
             fa.compute(kh, vh, 16*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             if (update(16*n_step)) return;
         }
     }
     if (nq1 == 12) {
         // Special case: TG for GLM-4.5/4.6
-        FlashAttn<Dk, Dv, 12, k_step> fa(scale, softcap, sinkf, sink_stride);
+        FlashAttn<Dk, Dv, 12, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
         fa.compute(kh, vh, 12, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
         return;
     }
     if (nq1 >= 8) {
         int n_step = nq1/8;
-        FlashAttn<Dk, Dv, 8, k_step> fa(scale, softcap, sinkf, sink_stride);
+        FlashAttn<Dk, Dv, 8, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
         fa.compute(kh, vh, 8*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
         if (update(8*n_step)) return;
     }
-    else if (nq1 >= 4) {
+    if (nq1 >= 4) {
         int n_step = nq1/4;
-        FlashAttn<Dk, Dv, 4, k_step> fa(scale, softcap, sinkf, sink_stride);
+        FlashAttn<Dk, Dv, 4, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
         fa.compute(kh, vh, 4*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
         if (update(4*n_step)) return;
     }
-    else if (nq1 >= 2) {
+    if (nq1 >= 3) {
+        int n_step = nq1/3;
+        FlashAttn<Dk, Dv, 3, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
+        fa.compute(kh, vh, 3*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
+        if (update(3*n_step)) return;
+    }
+    if (nq1 >= 2) {
         int n_step = nq1/2;
-        FlashAttn<Dk, Dv, 2, k_step> fa(scale, softcap, sinkf, sink_stride);
+        FlashAttn<Dk, Dv, 2, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
         fa.compute(kh, vh, 2*n_step, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
         if (update(2*n_step)) return;
     }
-    FlashAttn<Dk, Dv, 1, k_step> fa(scale, softcap, sinkf, sink_stride);
+    FlashAttn<Dk, Dv, 1, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
     fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
 }
 
@@ -2127,28 +2524,37 @@ inline void iqk_flash_helper(KHelper& kh, VHelper& vh, int nq1, int nk1, int str
 template <int Dk, int Dv, int k_step>
 inline void iqk_flash_helper_T(int nq1, int nk1, int stride_q, int stride_k, int stride_v, int stride_m, int stride_qkv,
                         const float * q, const char * k, const char * v, const char * mask,
-                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S) {
+                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias * bias = nullptr) {
     HelperBF16<Dk, k_step> kh(k, stride_k);
     HelperBF16<Dv, k_step> vh(v, stride_v);
     if (nk1 >= 4096) {
         if (nq1 >= 64) {
-            FlashAttnBF16<Dk, Dv, 64, k_step> fa(scale, softcap, sinkf, sink_stride);
+            FlashAttnBF16<Dk, Dv, 64, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
             fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             return;
         }
         else if (nq1 >= 16) {
-            FlashAttnBF16<Dk, Dv, 16, k_step> fa(scale, softcap, sinkf, sink_stride);
+            FlashAttnBF16<Dk, Dv, 16, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
             fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
             return;
         }
     }
     if (nq1 >= 8) {
-        FlashAttnBF16<Dk, Dv, 8, k_step> fa(scale, softcap, sinkf, sink_stride);
+        FlashAttnBF16<Dk, Dv, 8, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
         fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
     } else {
-        FlashAttnBF16<Dk, Dv, 1, k_step> fa(scale, softcap, sinkf, sink_stride);
+        FlashAttnBF16<Dk, Dv, 1, k_step> fa(scale, softcap, sinkf, sink_stride, bias);
         fa.compute(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, (const char *)mask, qkv, M, S);
     }
+}
+#elif defined(__ARM_FEATURE_BF16)
+template <int Dk, int Dv, int k_step>
+inline void iqk_flash_helper_T(int nq1, int nk1, int stride_q, int stride_k, int stride_v, int stride_m, int stride_qkv,
+                        const float * q, const char * k, const char * v, const char * mask,
+                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias * bias = nullptr) {
+    HelperBF16<Dk, k_step> kh(k, stride_k);
+    HelperBF16<Dv, k_step> vh(v, stride_v);
+    iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
 }
 #endif
 
@@ -2156,43 +2562,43 @@ template <int Dk, int Dv, int k_step, typename KHelper>
 inline bool iqk_flash_helper_T(KHelper& kh, ggml_type type_v,
                         int nq1, int nk1, int stride_q, int stride_v, int stride_m, int stride_qkv,
                         const float * q, const char * v, const char * mask,
-                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S) {
+                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias * bias = nullptr) {
 
     switch (type_v) {
         case GGML_TYPE_F16: {
             HelperF16 vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #ifdef __AVX512BF16__
         case GGML_TYPE_BF16: {
             HelperBF16<Dv, k_step> vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #endif
         case GGML_TYPE_Q8_0: {
             HelperQ80 vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q8_KV: {
             HelperQ8KV<Dv> vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q6_0: {
             HelperQ60 vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #if GGML_IQK_FA_ALL_QUANTS
         case GGML_TYPE_Q4_0: {
             HelperQ40 vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q4_1: {
             HelperQ41 vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_IQ4_NL: {
             HelperIQ4nl vh(v, stride_v);
-            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #endif
         default: return false;
@@ -2204,42 +2610,42 @@ template <int Dk, int Dv, int k_step>
 inline bool iqk_flash_helper_T(ggml_type type_k, ggml_type type_v,
                         int nq1, int nk1, int stride_q, int stride_k, int stride_v, int stride_m, int stride_qkv,
                         const float * q, const char * k, const char * v, const char * mask,
-                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S) {
+                        float scale, float softcap, float * qkv, const float * sinkf, int sink_stride, float * M, float * S, IQKRelBias * bias = nullptr) {
 
     bool result = false;
     switch (type_k) {
         case GGML_TYPE_F16: {
             HelperF16 kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q8_0: {
             HelperQ80 kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q8_0_R8: {
             HelperQ80R8<Dk> kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q6_0: {
             HelperQ60 kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #if GGML_IQK_FA_ALL_QUANTS
         case GGML_TYPE_Q8_KV: {
             HelperQ8KV<Dk> kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q4_0: {
             HelperQ40 kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_Q4_1: {
             HelperQ41 kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
         case GGML_TYPE_IQ4_NL: {
             HelperIQ4nl kh(k, stride_k);
-            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #endif
         default: break;
@@ -2250,11 +2656,15 @@ inline bool iqk_flash_helper_T(ggml_type type_k, ggml_type type_v,
 
 }
 
-#define IQK_FA_CASE(name) bool name(int int_type_k, int int_type_v,int nq,int nk,\
+#define IQK_FA_ARGS int int_type_k, int int_type_v,int nq,int nk,\
                          int stride_q, int stride_k, int stride_v, int stride_m, int stride_qkv,\
                          const float * q, const void * k, const void * v, const void * mask,\
                          float scale, float softcap,\
-                         float       * qkv, const float * sinkf, int sink_stride, float * M, float * S)
+                         float       * qkv, const float * sinkf, int sink_stride, float * M, float * S
+
+#define IQK_FA_CASE(name) bool name(IQK_FA_ARGS)
+
+bool iqk_fa_128_128_bias(IQK_FA_ARGS, IQKRelBias * bias);
 
 IQK_FA_CASE(iqk_fa_576_512);
 IQK_FA_CASE(iqk_fa_512_512);
@@ -2264,6 +2674,8 @@ IQK_FA_CASE(iqk_fa_192_192);
 IQK_FA_CASE(iqk_fa_256_256);
 IQK_FA_CASE(iqk_fa_128_128);
 IQK_FA_CASE(iqk_fa_96_96);
+IQK_FA_CASE(iqk_fa_80_80);
+IQK_FA_CASE(iqk_fa_72_72);
 IQK_FA_CASE(iqk_fa_64_64);
 
 #endif
