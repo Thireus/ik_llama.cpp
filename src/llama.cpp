@@ -4941,6 +4941,11 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             // ple.* layout: the shared Engram table (qwen4exp: the PLE table), host-resident and read by get_rows like engram_embd
             continue;
         }
+        if (model.arch == LLM_ARCH_DEEPSEEK41 && name.find(".engram_embd.weight") != std::string::npos) {
+            // per-layer Engram tables (e.g. from the separate ngram GGUF) are created in the
+            // input/host context and are not layer tensors; do not count them in fit sizing
+            continue;
+        }
         if (model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_RAON1_NANO) {
             if (name == "per_layer_token_embd.weight" ||
                 name == "per_layer_model_proj.weight" ||
@@ -9032,6 +9037,9 @@ static int llama_decode_internal(
             kv_self.n = kv_n_before;
         };
         auto halve_ubatch = [&]() -> bool {
+            if (!cparams.oom_recovery) {
+                return false;
+            }
             uint32_t min_ubatch = 1;
             if (!cparams.causal_attn) {
                 min_ubatch = std::max<uint32_t>(min_ubatch, n_tokens_all);
@@ -9980,7 +9988,7 @@ static bool get_can_shift(const struct llama_context & lctx) {
 }
 
 static int32_t llama_reserve_scheduler(llama_context & lctx) {
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < (lctx.cparams.oom_recovery ? 4 : 1); ++attempt) {
         int n_tokens = (int) std::min(lctx.cparams.n_ctx, lctx.cparams.n_ubatch);
         if (llm_arch_is_dflash_family(lctx.model.arch)) {
             n_tokens = std::min(n_tokens, (int) lctx.model.hparams.dflash_block_size);
@@ -10001,6 +10009,9 @@ static int32_t llama_reserve_scheduler(llama_context & lctx) {
         lctx.reset_scheduler();
         if (ggml_backend_sched_reserve(lctx.sched, gf)) {
             return 0;
+        }
+        if (!lctx.cparams.oom_recovery) {
+            break;
         }
         LLAMA_LOG_WARN("%s: failed to allocate compute buffers with n_ubatch=%d, halving\n",
                 __func__, (int) lctx.cparams.n_ubatch);
@@ -10871,6 +10882,9 @@ struct llama_context * llama_init_from_model(
     cparams.min_experts      = params.min_experts;
     cparams.thresh_experts   = params.thresh_experts;
     cparams.cuda_params      = params.cuda_params;
+#ifdef GGML_USE_CUDA
+    cparams.oom_recovery     = ggml_backend_cuda_oom_recovery_enabled(params.cuda_params);
+#endif
     cparams.mtp              = params.mtp;
     cparams.moe_cache_size   = params.moe_cache_size;
     cparams.moe_cache_policy = params.moe_cache_policy;
@@ -16516,7 +16530,7 @@ void llama_sample_softmax(struct llama_context * ctx, llama_token_data_array * c
 }
 
 void llama_sample_dist(struct llama_context * ctx, llama_token_data_array * candidates) {
-    llama_sample_softmax_impl(ctx ? &ctx->sampling : nullptr, candidates,  /* normalize */ true);
+    llama_sample_softmax_impl(ctx ? &ctx->sampling : nullptr, candidates,  /* normalize */ true, /* sort */ false);
 
 }
 void llama_sample_top_k(struct llama_context * ctx, llama_token_data_array * candidates, int32_t k, size_t min_keep) {
