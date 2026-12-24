@@ -49,26 +49,19 @@ static bool server_speculative_multimodal_supported(const common_params_speculat
 // ---- context-checkpoint disk spill (NVMe offload for checkpoint RAM) ----
 // A spilled entry keeps positions + spill_path with empty data; restore
 // reloads from disk (slot-checkpoint file format), failures fall back to
-// full reprocessing (status quo). Spill victims are picked by the same
-// variance-eviction rule create_checkpoint uses for cap eviction.
+// full reprocessing (status quo). Spill victims are picked by
+// select_checkpoint_victim; cap eviction under lcp uses its own score.
+// Slots and the prompt cache can share a file, it is removed with its last entry.
 #include <cstdio>
 #include <filesystem>
 
 static std::list<server_prompt_checkpoint>::iterator drop_checkpoint_entry(
         std::list<server_prompt_checkpoint> & ckpts,
         std::list<server_prompt_checkpoint>::iterator it) {
-    if (!it->spill_path.empty()) {
-        remove(it->spill_path.c_str());
-    }
     return ckpts.erase(it);
 }
 
 static void clear_checkpoints_and_spill(std::list<server_prompt_checkpoint> & ckpts) {
-    for (auto & c : ckpts) {
-        if (!c.spill_path.empty()) {
-            remove(c.spill_path.c_str());
-        }
-    }
     ckpts.clear();
 }
 
@@ -248,6 +241,11 @@ server_context::~server_context() {
     llama_batch_free(batch);
 }
 
+// very large scales overflow and leave NaNs in the KV cache that break all later requests
+static bool lora_scale_valid(double scale) {
+    return std::fabs(scale) <= 1000.0;
+}
+
 bool server_context::load_model(const gpt_params& params_) {
     params_base = params_;
 
@@ -259,6 +257,17 @@ bool server_context::load_model(const gpt_params& params_) {
 
     if (model == nullptr) {
         LOG_ERROR("unable to load model", { {"model", params_base.model} });
+        return false;
+    }
+
+    if (params_base.lora_init_without_apply) {
+        for (auto & la : lora_adapters) {
+            la.scale = 0.0f;
+        }
+    }
+    lora_applied = default_lora();
+
+    if (!parse_lora_aliases()) {
         return false;
     }
 
@@ -441,6 +450,7 @@ void server_context::init() {
         }
 
         slot.reset();
+        slot.lora = lora_applied;
 
         slots.push_back(std::move(slot));
     }
@@ -466,6 +476,10 @@ void server_context::init() {
         params_base.ctx_checkpoints_n = 0;
         params_base.cache_ram_mib    = 0;
         reuse_forced_off = true;
+    }
+    if (params_base.ctx_checkpoints_n < 2 && params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP) {
+        // lcp needs a root and a prompt-end checkpoint
+        params_base.ctx_checkpoint_eviction = COMMON_CHECKPOINT_EVICTION_VARIANCE;
     }
 
     if (params_base.cache_ram_mib != 0 && llama_model_supports_partial_kv_reuse(model)) {
@@ -579,6 +593,7 @@ void server_slot::reset() {
     n_past = 0;
     n_past_prompt = 0;
     n_past_lcp = -1;
+    n_past_msg = -1;
     n_discarded_prompt = 0;
     n_kept_prompt = 0;
     prompt_batch_i0 = -1;
@@ -1065,6 +1080,7 @@ void server_context::copy_data_to_cached_prompt(const server_tokens & tokens, se
     slot.server_cached_prompt.n_discarded_prompt = slot.n_discarded_prompt;
     slot.server_cached_prompt.n_kept_prompt = slot.n_kept_prompt;
     slot.server_cached_prompt.think_tokens = slot.params.think_tokens;
+    slot.server_cached_prompt.lora = slot.lora;
 }
 
 server_slot* server_context::get_available_slot(const server_task& task) {
@@ -1084,6 +1100,9 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             auto& cache_tokens = slot.cache_tokens;
             // skip the slot if it does not contains prompt
             if (cache_tokens.empty()) {
+                continue;
+            }
+            if (slot.lora != task.lora) {
                 continue;
             }
             std::pair<common_prefix, float> sim;
@@ -1155,6 +1174,9 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             if (f_keep < cache_ram_similarity) {
                 update_cache = true;
             }
+            if (ret->lora != task.lora) {
+                update_cache = true;
+            }
         }
 
         update_cache = update_cache && prompt_cache;
@@ -1175,6 +1197,7 @@ server_slot* server_context::get_available_slot(const server_task& task) {
             ret->prompt_save(*prompt_cache);
             LLAMA_LOG_INFO("prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
         }
+        slot_set_lora(*ret, task.lora);
         // has prompts saved earlier to load
         if (prompt_cache && !prompt_cache->states.empty()) {
             const int64_t t_start = ggml_time_us();
@@ -1273,6 +1296,7 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.oai_resp_fc_id.clear();
     slot.params.timings_per_token = json_value(data, "timings_per_token", false);
     slot.params.return_tokens = json_value(data, "return_tokens", false);
+    slot.params.n_last_content = json_value(data, "n_last_content", 0);
     slot.params.stream = json_value(data, "stream", false);
     auto stream_opt = json_value(data, "stream_options", json::object());
     slot.params.include_usage = json_value(stream_opt, "include_usage", false);
@@ -2166,6 +2190,8 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     } while (false);
     slot.prev_elb_states = slot.ctx_sampling->elb_states;
 
+    slot_set_lora(slot, task.lora);
+
     slot.command = SLOT_COMMAND_LOAD_PROMPT;
     // slot.prompt_tokens.clear();
 
@@ -2175,6 +2201,207 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
         });
     slot.task = std::make_unique<const server_task>(std::move(task));
     return true;
+}
+
+std::vector<float> server_context::default_lora() const {
+    std::vector<float> scales;
+    for (const auto & la : lora_adapters) {
+        scales.push_back(la.scale);
+    }
+    return scales;
+}
+
+// --lora-alias NAME=ID[:SCALE][,ID[:SCALE]...]
+bool server_context::parse_lora_aliases() {
+    lora_aliases.clear();
+    for (const auto & alias : params_base.lora_aliases) {
+        const std::string & name = alias.first;
+        const std::string & spec = alias.second;
+        std::vector<float> scales(lora_adapters.size(), 0.0f);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t end = spec.find(',', pos);
+            if (end == std::string::npos) {
+                end = spec.size();
+            }
+            const std::string item = spec.substr(pos, end - pos);
+            pos = end + 1;
+            if (item.empty()) {
+                continue;
+            }
+            const size_t colon = item.find(':');
+            int id = -1;
+            float scale = 1.0f;
+            try {
+                size_t n = 0;
+                id = std::stoi(item.substr(0, colon), &n);
+                if (n != (colon == std::string::npos ? item.size() : colon)) {
+                    id = -1;
+                }
+                if (colon != std::string::npos) {
+                    const std::string str = item.substr(colon + 1);
+                    scale = std::stof(str, &n);
+                    if (n != str.size() || !lora_scale_valid(scale)) {
+                        id = -1;
+                    }
+                }
+            } catch (const std::exception &) {
+                id = -1;
+            }
+            if (id < 0 || id >= (int) scales.size()) {
+                LOG_ERROR("invalid --lora-alias: bad adapter id or scale", { {"alias", name}, {"spec", spec}, {"n_adapters", scales.size()} });
+                return false;
+            }
+            scales[id] = scale;
+        }
+        lora_aliases[name] = scales;
+        LOG_INFO("LoRA alias", { {"model", name}, {"scales", scales} });
+    }
+    return true;
+}
+
+bool server_context::parse_lora_scales(const json& data, std::vector<float>& scales, std::string& error) const {
+    if (!data.is_array()) {
+        error = "\"lora\" must be an array of {\"id\": int, \"scale\": float}";
+        return false;
+    }
+    scales.assign(lora_adapters.size(), 0.0f);
+    for (const auto & entry : data) {
+        if (!entry.is_object() || !entry.contains("id") || !entry.at("id").is_number_integer() ||
+            !entry.contains("scale") || !entry.at("scale").is_number()) {
+            error = "invalid \"lora\" entry, expected {\"id\": int, \"scale\": float}";
+            return false;
+        }
+        const int64_t id = entry.at("id").get<int64_t>();
+        if (id < 0 || id >= (int64_t) scales.size()) {
+            error = "invalid adapter id " + std::to_string(id) + " in \"lora\" (" + std::to_string(scales.size()) + " adapters loaded)";
+            return false;
+        }
+        const double scale = entry.at("scale").get<double>();
+        if (!lora_scale_valid(scale)) {
+            error = "invalid \"scale\" in \"lora\", must be between -1000 and 1000";
+            return false;
+        }
+        scales[id] = (float) scale;
+    }
+    return true;
+}
+
+bool server_context::parse_lora_request(const json& data, std::vector<float>& scales, std::string& error) const {
+    scales = default_lora();
+    const auto it = data.find("lora");
+    if (it != data.end() && !it->is_null()) {
+        if (!parse_lora_scales(*it, scales, error)) {
+            return false;
+        }
+    } else {
+        const auto it_model = data.find("model");
+        if (it_model != data.end() && it_model->is_string()) {
+            const auto alias = lora_aliases.find(it_model->get<std::string>());
+            if (alias != lora_aliases.end()) {
+                scales = alias->second;
+            }
+        }
+    }
+    const std::string sys_prompt = data.contains("system_prompt")
+        ? json_value(data, "system_prompt", std::string())
+        : system_prompt;
+    if (!sys_prompt.empty() && scales != default_lora()) {
+        error = "system_prompt is computed with the default LoRA adapters and cannot be used with other \"lora\" scales";
+        return false;
+    }
+    return true;
+}
+
+void server_context::apply_lora(const std::vector<float>& scales) {
+    if (scales == lora_applied) {
+        return;
+    }
+    llama_lora_adapter_clear(ctx);
+    for (size_t i = 0; i < lora_adapters.size() && i < scales.size(); ++i) {
+        if (scales[i] != 0.0f) {
+            llama_lora_adapter_set(ctx, lora_adapters[i].adapter, scales[i]);
+        }
+    }
+    lora_applied = scales;
+}
+
+void server_context::select_batch_lora() {
+    auto is_pending = [](const server_slot & slot) {
+        return slot.state == SLOT_STATE_PROCESSING ||
+              (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT);
+    };
+    // switch to the scales of the slot that has waited longest: after max_wait iterations of
+    // generation, or after every iteration while a prompt is being processed
+    const server_slot * oldest = nullptr;
+    bool any_applied = false;
+    bool applied_prompt = false;
+    for (const auto & slot : slots) {
+        if (!is_pending(slot)) {
+            continue;
+        }
+        if (slot.lora == lora_applied) {
+            any_applied = true;
+            if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT) {
+                applied_prompt = true;
+            }
+        } else if (oldest == nullptr || slot.lora_n_wait > oldest->lora_n_wait) {
+            oldest = &slot;
+        }
+    }
+    constexpr int32_t max_wait = 16;
+    if (oldest != nullptr && (!any_applied || applied_prompt || lora_n_held >= max_wait)) {
+        lora_batch = oldest->lora;
+        lora_n_held = 1;
+    } else {
+        lora_batch = lora_applied;
+        lora_n_held = std::min(lora_n_held + 1, max_wait);
+    }
+    for (auto & slot : slots) {
+        if (!is_pending(slot) || slot.lora == lora_batch) {
+            slot.lora_n_wait = 0;
+        } else {
+            slot.lora_n_wait++;
+        }
+    }
+    apply_lora(lora_batch);
+}
+
+void server_context::slot_set_lora(server_slot& slot, const std::vector<float>& lora) {
+    // the KV cache of the slot is only valid for the LoRA scales it was computed with
+    if (slot.lora != lora) {
+        if (!slot.cache_tokens.empty()) {
+            SLT_INF(slot, "LoRA scales changed, dropping %d cached tokens\n", (int) slot.cache_tokens.size());
+            slot_clear_cache(slot);
+        }
+        slot.lora = lora;
+    }
+}
+
+void server_context::slot_clear_cache(server_slot& slot) {
+    // keep the system prompt part of the sequence
+    const llama_pos p0 = (llama_pos) system_tokens.size();
+    if (!common_speculative_trim_sequence(slot.spec, ctx, slot.id, p0)) {
+        common_speculative_clear_sequence_kv(slot.spec, ctx, slot.id);
+        if (p0 != 0) {
+            llama_kv_cache_seq_cp(ctx, 0, slot.id, -1, -1);
+        }
+    }
+    if (slot.spec != nullptr) {
+        common_speculative_clear_sequence(slot.spec, slot.id, false);
+    }
+    slot.cache_tokens.clear();
+    slot.n_past = 0;
+    slot.n_past_prompt = 0;
+    slot.n_discarded_prompt = 0;
+    slot.n_kept_prompt = 0;
+    slot.n_prompt_tokens_cache = 0;
+    clear_checkpoints_and_spill(slot.server_cached_prompt.checkpoints);
+    slot.server_cached_prompt.tokens.clear();
+    slot.server_cached_prompt.data.clear();
+    slot.checkpoint_pos = -1;
+    slot.do_checkpoint = false;
+    slot.do_rewind_chekpoint = false;
 }
 
 void server_context::kv_cache_clear() {
@@ -2246,7 +2473,7 @@ static inline int server_decode(llama_context * ctx, const llama_batch & batch) 
 #endif
 }
 
-void server_context::system_prompt_update() {
+bool server_context::system_prompt_update() {
     LOG_VERBOSE("system prompt update", {
         {"system_prompt", system_prompt},
         });
@@ -2256,6 +2483,9 @@ void server_context::system_prompt_update() {
 
     if (!system_prompt.empty()) {
         system_tokens = ::common_tokenize(ctx, system_prompt, true);
+
+        // the shared system prompt KV is computed with the default LoRA scales
+        apply_lora(default_lora());
 
         const int32_t n_batch = llama_n_batch(ctx);
         const int32_t n_tokens_prompt = system_tokens.size();
@@ -2271,7 +2501,7 @@ void server_context::system_prompt_update() {
 
             if (server_decode(ctx, batch) != 0) {
                 LOG_ERROR("llama_decode() failed", {});
-                return;
+                return false;
             }
         }
 
@@ -2279,9 +2509,13 @@ void server_context::system_prompt_update() {
         for (int32_t i = 1; i <= params_base.n_parallel; ++i) {
             llama_kv_cache_seq_cp(ctx, 0, i, -1, -1);
         }
+        for (auto & slot : slots) {
+            slot.lora = lora_applied;
+        }
     }
 
     system_need_update = false;
+    return true;
 }
 
 bool server_context::system_prompt_set(const std::string& sys_prompt) {
@@ -2582,6 +2816,11 @@ json server_context::get_formatted_generation(const server_slot& slot) const {
         samplers_sequence.emplace_back(llama_sampling_type_to_str(sampler_type));
     }
 
+    json lora = json::array();
+    for (size_t i = 0; i < slot.lora.size(); ++i) {
+        lora.push_back({ {"id", i}, {"scale", slot.lora[i]} });
+    }
+
     auto grammar_triggers = json::array();
     for (const auto& trigger : slot.sparams.grammar_triggers) {
         grammar_triggers.push_back(trigger.to_json<json>());
@@ -2633,7 +2872,8 @@ json server_context::get_formatted_generation(const server_slot& slot) const {
         {"chat_format",               common_chat_format_name(slot.params.chat_parser_params.format)},
         {"reasoning_format",          common_reasoning_format_name(slot.params.chat_parser_params.reasoning_format)},
         {"reasoning_in_content",      slot.params.chat_parser_params.reasoning_in_content},
-        {"samplers",                  samplers_sequence}
+        {"samplers",                  samplers_sequence},
+        {"lora",                      lora}
     };
 }
 
@@ -3048,28 +3288,30 @@ static size_t load_checkpoints_from_file(const std::string & filename, std::list
 
 // spill one checkpoint's blob to disk as a single-checkpoint slot-file;
 // the entry keeps positions and an empty data vector afterwards.
-static std::string ckpt_spill_path(int slot_id, const server_prompt_checkpoint & ckpt, const std::string & dir) {
-    char buf[512];
-    snprintf(buf, sizeof(buf), "%s/ckpt-s%d-p%d-n%lld.bin", dir.c_str(), slot_id, (int) ckpt.pos_max, (long long) ckpt.n_tokens);
-    return std::string(buf);
+static std::shared_ptr<const std::string> make_spill_file(int slot_id, const std::string & dir) {
+    static int64_t n_files = 0;
+    const std::string path = dir + "/ckpt-s" + std::to_string(slot_id) + "-" + std::to_string(n_files++) + ".bin";
+    return std::shared_ptr<const std::string>(new std::string(path), [](const std::string * p) {
+        std::remove(p->c_str());
+        delete p;
+    });
 }
 
 static bool spill_checkpoint(int slot_id, server_prompt_checkpoint & ckpt, const std::string & dir) {
     if (ckpt.data.empty() || dir.empty()) {
         return !ckpt.data.empty();
     }
-    const std::string path = ckpt_spill_path(slot_id, ckpt, dir);
+    const auto path = make_spill_file(slot_id, dir);
     std::list<server_prompt_checkpoint> out;
     out.push_back(std::move(ckpt)); // data moves into the record, positions stay
-    save_checkpoints_to_file(path, out);
+    save_checkpoints_to_file(*path, out);
     // read back with the shared loader (validates magic/version/records);
     // a corrupt blob falls back to full reprocessing right away, not on restore
     std::list<server_prompt_checkpoint> loaded;
-    load_checkpoints_from_file(path, loaded);
+    load_checkpoints_from_file(*path, loaded);
     bool ok = loaded.size() == 1 && !loaded.front().data.empty()
         && loaded.front().pos_min == ckpt.pos_min && loaded.front().pos_max == ckpt.pos_max;
     if (!ok) {
-        remove(path.c_str());
         return false;
     }
     ckpt.spill_path = path;
@@ -3080,28 +3322,29 @@ static bool load_spilled_checkpoint(server_prompt_checkpoint & ckpt) {
     if (!ckpt.data.empty()) {
         return true;
     }
-    if (ckpt.spill_path.empty()) {
+    if (!ckpt.spill_path) {
         return false;
     }
     std::list<server_prompt_checkpoint> loaded;
-    load_checkpoints_from_file(ckpt.spill_path, loaded);
+    load_checkpoints_from_file(*ckpt.spill_path, loaded);
     if (loaded.size() != 1) {
         return false;
     }
     const auto & e = loaded.front();
     if (e.pos_min != ckpt.pos_min || e.pos_max != ckpt.pos_max || e.data.empty()) {
-        remove(ckpt.spill_path.c_str()); // stale or corrupt blob
+        ckpt.spill_path.reset(); // stale or corrupt blob
         return false;
     }
     ckpt.data = std::move(e.data); // n_tokens/positions stay from the in-memory entry
     return true;
 }
 
-static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens) {
+static size_t save_server_tokens_to_file(const std::string & filename, const server_tokens & tokens, const std::vector<float> & lora) {
     std::ofstream file(filename, std::ios::binary);
     json token_json = tokens.to_json();
     token_json["magic"] = LLAMA_SERVER_MAGIC;
     token_json["version"] = LLAMA_SERVER_VERSION;
+    token_json["lora"] = lora;
     size_t pos = 0;
     if (file.is_open()) {
         file << token_json;
@@ -3111,7 +3354,8 @@ static size_t save_server_tokens_to_file(const std::string & filename, const ser
     return pos;
 }
 
-static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens) {
+static size_t load_server_tokens_from_file(const std::string & filename,  server_tokens & tokens, std::vector<float> & lora) {
+    lora.clear();
     std::ifstream file(filename, std::ios::binary);
     if (!file.is_open()) {
         return 0;
@@ -3130,6 +3374,9 @@ static size_t load_server_tokens_from_file(const std::string & filename,  server
         return 0;
     }
     tokens.from_json(token_json);
+    if (token_json.contains("lora") && token_json.at("lora").is_array()) {
+        lora = token_json.at("lora").get<std::vector<float>>();
+    }
 
     return pos;
 }
@@ -3143,6 +3390,19 @@ void server_context::process_single_task(server_task&& task) {
     case SERVER_TASK_TYPE_DECISION:
     {
         const int id_slot = json_value(task.data, "id_slot", -1);
+
+        if (lora_pending_id != -1) {
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+
+        {
+            std::string error;
+            if (!parse_lora_request(task.data, task.lora, error)) {
+                send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
+                break;
+            }
+        }
 
         server_slot* slot;
 
@@ -3311,13 +3571,17 @@ void server_context::process_single_task(server_task&& task) {
             queue_tasks.defer(std::move(task));
             break;
         }
+        if (system_need_update && !system_prompt_update()) {
+            send_error(task, "failed to compute the system prompt", ERROR_TYPE_SERVER);
+            break;
+        }
 
         const size_t token_count = slot->cache_tokens.size();
         const int64_t t_start = ggml_time_us();
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
-        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens);
+        save_server_tokens_to_file(filepath+".tokens.json", slot->cache_tokens, slot->lora);
         create_checkpoint(*slot);
         size_t saved = save_checkpoints_to_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
@@ -3354,10 +3618,23 @@ void server_context::process_single_task(server_task&& task) {
             queue_tasks.defer(std::move(task));
             break;
         }
+        if (system_need_update && !system_prompt_update()) {
+            send_error(task, "failed to compute the system prompt", ERROR_TYPE_SERVER);
+            break;
+        }
         const int64_t t_start = ggml_time_us();
 
         std::string filename = task.data.at("filename");
         std::string filepath = task.data.at("filepath");
+
+        server_tokens tokens;
+        std::vector<float> lora;
+        const bool has_tokens = load_server_tokens_from_file(filepath+".tokens.json", tokens, lora) != 0;
+        // the saved KV includes the system prompt, which must match the default scales
+        if (!system_prompt.empty() && lora != default_lora()) {
+            send_error(task, "Unable to restore slot, the file was not saved with the LoRA scales of the current system prompt", ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
 
         slot->cache_tokens.resize(slot->n_ctx);
         size_t token_count = 0;
@@ -3367,7 +3644,10 @@ void server_context::process_single_task(server_task&& task) {
             send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
             break;
         }
-        load_server_tokens_from_file(filepath+".tokens.json", slot->cache_tokens);
+        if (has_tokens) {
+            slot->cache_tokens = std::move(tokens);
+        }
+        slot->lora = lora;
         size_t loaded = load_checkpoints_from_file(filepath + ".checkpoints", slot->server_cached_prompt.checkpoints);
 
         const int64_t t_end = ggml_time_us();
@@ -3419,7 +3699,53 @@ void server_context::process_single_task(server_task&& task) {
     } break;
     case SERVER_TASK_TYPE_SET_LORA:
     {
-        llama_lora_adapters_apply(ctx, lora_adapters);
+        std::vector<float> scales;
+        std::string error;
+        if (!parse_lora_scales(task.data.at("lora"), scales, error)) {
+            send_error(task, error, ERROR_TYPE_INVALID_REQUEST);
+            break;
+        }
+        if (lora_pending_id != -1 && lora_pending_id != task.id) {
+            queue_tasks.defer(std::move(task));
+            break;
+        }
+        // the system prompt KV depends on the default scales, recompute it when all slots are idle
+        const bool update_system = !system_prompt.empty() && scales != default_lora();
+        if (update_system) {
+            bool busy = false;
+            for (const auto & slot : slots) {
+                if (slot.state != SLOT_STATE_IDLE || slot.command != SLOT_COMMAND_NONE) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (busy) {
+                // hold back new requests, otherwise the slots may never be idle at the same time
+                lora_pending_id = task.id;
+                queue_tasks.defer(std::move(task));
+                break;
+            }
+        }
+        if (lora_pending_id != -1) {
+            lora_pending_id = -1;
+            queue_tasks.notify_slot_changed();
+        }
+        const std::vector<float> scales_old = default_lora();
+        for (size_t i = 0; i < lora_adapters.size(); ++i) {
+            lora_adapters[i].scale = scales[i];
+        }
+        if (update_system) {
+            system_prompt_set(system_prompt);
+            if (!system_prompt_update()) {
+                for (size_t i = 0; i < lora_adapters.size(); ++i) {
+                    lora_adapters[i].scale = scales_old[i];
+                }
+                // if this fails too, system_need_update stays set and the next use of the slots retries it
+                system_prompt_update();
+                send_error(task, "failed to recompute the system prompt, the LoRA scales are unchanged", ERROR_TYPE_SERVER);
+                break;
+            }
+        }
         server_task_result result;
         result.id = task.id;
         result.error = false;
@@ -3890,6 +4216,9 @@ void server_context::add_sampled_tokens() {
         if (slot.state == SLOT_STATE_IDLE) {
             continue;
         }
+        if (slot.lora != lora_batch) {
+            continue;
+        }
         slot.spec_target_only = false;
 
         // generate draft tokens in speculative decoding mode
@@ -4291,7 +4620,6 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
     auto & ckpts = slot.server_cached_prompt.checkpoints;
     const bool is_lcp = eviction == COMMON_CHECKPOINT_EVICTION_LCP;
     const bool use_variance = eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                              eviction == COMMON_CHECKPOINT_EVICTION_AUTO ||
                               (is_lcp && cap_total >= 4);
     if (!dir.empty() && ram_live >= 0) {
         while ((int) count_resident_ckpts(ckpts) > ram_live) {
@@ -4329,9 +4657,14 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
         const int64_t t_start = ggml_time_us();
         const bool is_lcp = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP;
         const bool mark_lcp_root = is_lcp && slot.do_checkpoint_lcp;
-        const size_t effective_cap = is_lcp
-            ? std::max<size_t>(2, (size_t)params_base.ctx_checkpoints_n)
-            : (size_t)params_base.ctx_checkpoints_n;
+        const size_t effective_cap = (size_t)params_base.ctx_checkpoints_n;
+        // with 2 checkpoints a root and a prompt end fill the list
+        if (is_lcp && !prompt_end && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
+            slot.server_cached_prompt.checkpoints.back().prompt_end &&
+            (effective_cap == 2 || slot.cache_tokens.n_tokens() - slot.server_cached_prompt.checkpoints.back().n_tokens < params_base.ctx_checkpoints_interval)) {
+            slot.checkpoint_pos = pos_max;
+            return false;
+        }
         if (prompt_end) {
             // Under lcp with cap >= 4, keep the previous prompt_end (pre-<reasoning>) alongside the new one
             // so stripping <reasoning> blocks on the next turn still hits a valid checkpoint.
@@ -4346,53 +4679,52 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                 }
             }
         }
-        if (is_lcp && slot.server_cached_prompt.checkpoints.size() >= effective_cap &&
-            !slot.server_cached_prompt.checkpoints.back().prompt_end &&
-            !slot.server_cached_prompt.checkpoints.back().is_lcp_root) {
-            auto & cur = slot.server_cached_prompt.checkpoints.back();
-            server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
-            cur.prompt_end = prompt_end;
-            cur.is_lcp_root = mark_lcp_root;
-            slot.checkpoint_pos = pos_max;
-        } else {
-            while (slot.server_cached_prompt.checkpoints.size() >= effective_cap) {
-                const bool use_variance = params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
-                                          params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_AUTO ||
-                                          (is_lcp && effective_cap >= 4);
-                auto it = select_checkpoint_victim(slot.server_cached_prompt.checkpoints, use_variance, false);
-                if (is_lcp && it != slot.server_cached_prompt.checkpoints.end() &&
-                    (it->prompt_end || it->is_lcp_root)) {
-                    // protect the prompt-end and LCP-root checkpoints; evict the first unprotected entry instead
-                    it = std::find_if(slot.server_cached_prompt.checkpoints.begin(), slot.server_cached_prompt.checkpoints.end(),
-                        [](const server_prompt_checkpoint & ckpt) { return !ckpt.prompt_end && !ckpt.is_lcp_root; });
-                    if (it == slot.server_cached_prompt.checkpoints.end()) {
-                        for (auto rit = slot.server_cached_prompt.checkpoints.rbegin(); rit != slot.server_cached_prompt.checkpoints.rend(); ++rit) {
-                            if (!rit->is_lcp_root) {
-                                it = std::prev(rit.base());
-                                break;
-                            }
-                        }
-                        if (it == slot.server_cached_prompt.checkpoints.end() && !slot.server_cached_prompt.checkpoints.empty()) {
-                            it = std::prev(slot.server_cached_prompt.checkpoints.end());
-                        }
+        while (slot.server_cached_prompt.checkpoints.size() >= effective_cap) {
+            auto & ckpts = slot.server_cached_prompt.checkpoints;
+            auto it = ckpts.end();
+            if (is_lcp) {
+                // an unprotected entry first; a gap may grow with its distance from the end of the cache
+                auto it_root = ckpts.begin();
+                float score_min = INFINITY;
+                llama_pos d_min = INT32_MAX;
+                llama_pos pos_prev = -1;
+                for (auto cur = ckpts.begin(); cur != ckpts.end(); pos_prev = cur->pos_max, ++cur) {
+                    const llama_pos d = cur->pos_max - pos_prev;
+                    if (cur->is_lcp_root && d < d_min) {
+                        d_min = d;
+                        it_root = cur;
+                    }
+                    if (cur->prompt_end || cur->is_lcp_root) {
+                        continue;
+                    }
+                    const auto next = std::next(cur);
+                    const llama_pos pos_after = next == ckpts.end() ? pos_max : next->pos_max;
+                    const float score = d * std::log((float)std::max(2, pos_max - cur->pos_max) / std::max(1, pos_max - pos_after));
+                    if (score < score_min) {
+                        score_min = score;
+                        it = cur;
                     }
                 }
-                if (it == slot.server_cached_prompt.checkpoints.end()) {
-                    break;
+                if (it == ckpts.end()) {
+                    it = it_root;
                 }
-                const auto & cur = *it;
-                SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
-                drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
+            } else {
+                it = select_checkpoint_victim(ckpts, params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE, false);
             }
-
-            auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
-            server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
-            cur.prompt_end = prompt_end;
-            cur.is_lcp_root = mark_lcp_root;
-            slot.checkpoint_pos = pos_max;
+            if (it == slot.server_cached_prompt.checkpoints.end()) {
+                break;
+            }
+            const auto & cur = *it;
+            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024);
+            drop_checkpoint_entry(slot.server_cached_prompt.checkpoints, it);
         }
-        auto & cur = slot.server_cached_prompt.checkpoints.back();
+
+        auto & cur = slot.server_cached_prompt.checkpoints.emplace_back();
+        server_prompt_checkpoint_update(cur, ctx, slot.id, slot.cache_tokens.n_tokens(), pos_min, pos_max);
+        cur.prompt_end = prompt_end;
+        cur.is_lcp_root = mark_lcp_root;
+        slot.checkpoint_pos = pos_max;
 
         SLT_WRN(slot, "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, took %.2f ms)\n",
             (int)slot.server_cached_prompt.checkpoints.size(), (int)effective_cap, cur.pos_min, cur.pos_max, cur.n_tokens, (float)cur.data.size() / 1024 / 1024,
@@ -4404,6 +4736,26 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
     return do_checkpoint;
 }
 
+// a message with another role leaves the prompt in the role header, before the content
+static const int32_t n_role_header = 8;
+
+static int32_t last_message_start(const server_slot & slot) {
+    int32_t n_bytes = slot.params.n_last_content;
+    for (int32_t i = slot.n_prompt_tokens - 1; n_bytes > 0 && i >= 64; --i) {
+        if (slot.prompt_tokens[i] == LLAMA_TOKEN_NULL) {
+            break;
+        }
+        n_bytes -= (int32_t)common_token_to_piece(slot.ctx, slot.prompt_tokens[i], true).size();
+        if (n_bytes <= 0) {
+            for (int32_t k = 0; k < n_role_header && i > 64 && slot.prompt_tokens[i - 2] != LLAMA_TOKEN_NULL; ++k) {
+                --i;
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
 void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t n_batch,  int32_t & batch_type) {
     if (params_base.cont_batching || batch.n_tokens == 0) {
         for (auto& slot : slots) {
@@ -4411,7 +4763,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
             slot.prompt_batch_i1 = -1;
 
             // this slot still has a prompt to be processed
-            if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT) {
+            if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT && slot.lora == lora_batch) {
                 auto& prompt_tokens = slot.prompt_tokens;
 
                 // we haven't tokenized the prompt yet - do it now:
@@ -4609,6 +4961,15 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         }
                     }
                     apply_checkpoint(slot);
+                    const auto & ckpts = slot.server_cached_prompt.checkpoints;
+                    if (!ckpts.empty() && ckpts.back().is_lcp_root && ckpts.back().n_tokens == slot.n_past &&
+                        slot.n_past_lcp - slot.n_past_prompt <= n_role_header) {
+                        slot.n_past_lcp = -1;
+                    }
+                    if (params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_LCP && params_base.do_checkpoint &&
+                        slot.params.cache_prompt && slot.n_past_prompt == 0) {
+                        slot.n_past_msg = last_message_start(slot);
+                    }
                     slot.n_prompt_tokens_cache = slot.n_past_prompt;
                     slot.n_prompt_tokens_processed = 0;
                 }
@@ -4745,6 +5106,10 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         slot.do_checkpoint = true;
                         slot.do_checkpoint_lcp = true;
                         slot.n_past_lcp = -1;
+                    }
+                    if (slot.n_past_prompt == slot.n_past_msg) {
+                        slot.do_checkpoint = true;
+                        slot.do_checkpoint_lcp = true;
                     }
                     if (params_base.do_checkpoint && slot.n_prompt_tokens - slot.n_past_prompt == params_base.ctx_checkpoints_tolerance) {
                         slot.do_checkpoint = true;
@@ -5644,8 +6009,13 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 }
 
 void server_context::update_slots() {
-    if (system_need_update) {
-        system_prompt_update();
+    if (system_need_update && !system_prompt_update()) {
+        for (auto & slot : slots) {
+            if (slot.is_processing()) {
+                send_error(slot, "failed to compute the system prompt", ERROR_TYPE_SERVER);
+                slot.release();
+            }
+        }
     }
     // release slots
     release_slots();
@@ -5667,6 +6037,8 @@ void server_context::update_slots() {
     // apply context-shift if needed
     // TODO: simplify and improve
     context_shift();
+
+    select_batch_lora();
 
     // start populating the batch for this iteration
     common_batch_clear(batch);

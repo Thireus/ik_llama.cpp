@@ -48,14 +48,16 @@ ggml_cgraph * llm_build_context::build_nemochonk() {
             llm_build_kv_store(lctx, ctx0, hparams, cparams, kv_self, gf, key, value, n_tokens, head, cb, il);
             return nullptr;
         }
+        int thresh = 4*top_k;
+        bool can_use_causal = ids && cparams.flash_attn && n_kv >= thresh;
         auto mask = causal;
-        if (ids) {
+        if (ids && !can_use_causal) {
             mask = cparams.flash_attn ? ggml_indexer_mask(ctx0, causal, ids) : build_deepseek2_dsa_sparse_mask(ids, causal, top_k);
             cb(mask, "dsa_sparse_mask", il);
         }
         return build_std_attention(gf, nullptr, x, nullptr, nullptr, nullptr, mask, nullptr, nullptr,
                 1.0f / sqrtf(float(hparams.n_embd_head_k(il))), 0.0f, 0, il, false, false, false, false, false, nullptr, -1, 0.0f,
-                nullptr, nullptr, nullptr, n_kv >= 5*top_k ? ids : nullptr);
+                nullptr, nullptr, nullptr, n_kv >= thresh ? ids : nullptr);
     };
 
     auto routed_moe = [&](ggml_tensor * input, int il) {

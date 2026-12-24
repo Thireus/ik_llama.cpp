@@ -207,6 +207,18 @@ if (GGML_NUMA_SHARD AND GGML_IQK_MUL_MAT AND GGML_EXPERT_CHUNKING AND CMAKE_SYST
     set_tests_properties(test-numa-barrier PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OMP_DYNAMIC=FALSE")
     llama_build_and_test(test-numa-resync.cpp)
     set_tests_properties(test-numa-resync PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-numa-nodes.cpp)
+    set_tests_properties(test-numa-nodes PROPERTIES SKIP_RETURN_CODE 77)
+    if (GGML_OPENMP)
+        find_package(OpenMP)
+        if (OpenMP_CXX_FOUND)
+            target_link_libraries(test-numa-nodes PRIVATE OpenMP::OpenMP_CXX)
+            # the same checks with the primary thread bound to one OpenMP place
+            llama_test(test-numa-nodes NAME test-numa-nodes-omp-bound)
+            set_tests_properties(test-numa-nodes-omp-bound PROPERTIES SKIP_RETURN_CODE 77
+                                 ENVIRONMENT "OMP_PROC_BIND=close;OMP_PLACES=cores")
+        endif()
+    endif()
     if (GGML_OPENMP)
         find_package(OpenMP)
         if (OpenMP_CXX_FOUND)
@@ -221,6 +233,7 @@ llama_build_and_test(test-sensenova-loop.cpp )
 llama_build_and_test(test-dory-loop.cpp )
 llama_build_and_test(test-kimi-k3-arch.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-kimi-k3-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+llama_build_and_test(test-muse-glimmer-tools.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 #llama_build_and_test(test-log.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
