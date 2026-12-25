@@ -1741,7 +1741,11 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         //.from_float               = (ggml_from_float_t) ggml_fp32_to_bf16_row,
         //.from_float_ref           = (ggml_from_float_t) ggml_fp32_to_bf16_row_ref,
         //.vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
+#if defined __AVX512F__ && !defined __AVX512BF16__
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot_type             = GGML_TYPE_BF16,
+#endif
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
@@ -26800,7 +26804,7 @@ static void ggml_compute_forward_delta_net_f32(
 
     if (src7) {
         // src7 signals that the copy was fused away, so the op updates the state in its own
-        // input - safe because threads own disjoint heads
+        // input - safe because threads own disjoint state rows
         GGML_ASSERT(src7->data == src5->data);
         GGML_ASSERT(src7->type == GGML_TYPE_F32);
         GGML_ASSERT(ggml_is_contiguous(src7));
@@ -26812,7 +26816,13 @@ static void ggml_compute_forward_delta_net_f32(
         GGML_ASSERT(src6->ne[0] >= (n_tokens - 1)*state_step_stride);
     }
 
-    if (iqk_fused_delta_net(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
+    iqk_fused_delta_net_fn * kernel = iqk_fused_delta_net;
+#if defined(GGML_NUMA_SHARD) && defined(__AVX512F__)
+    if (ggml_numa_shard_active()) {
+        kernel = iqk_fused_delta_net_shard;
+    }
+#endif
+    if (kernel(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
                 src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
                 q_data, k_data, v_data, g_data, beta_data, state_in,
                 out_data, state_working, saved_steps, (int) state_step_stride, ith, nth)) {
