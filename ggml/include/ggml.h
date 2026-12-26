@@ -927,6 +927,7 @@ extern "C" {
     // computation graph
     struct ggml_cgraph {
         uint64_t uid;
+        uint64_t graph_hash; // scheduler-computed graph structure hash (0 = not computed)
         int size;
         int n_nodes;
         int n_leafs;
@@ -1510,6 +1511,13 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_fma(
             struct ggml_context * ctx,
             struct ggml_tensor  * c,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
+    GGML_API struct ggml_tensor * ggml_fma_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * s,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 

@@ -224,6 +224,7 @@ enum llm_chat_template {
     LLM_CHAT_TEMPLATE_MISTRAL_V3_TEKKEN,
     LLM_CHAT_TEMPLATE_MISTRAL_V7,
     LLM_CHAT_TEMPLATE_PHI_3,
+    LLM_CHAT_TEMPLATE_PHI_4,
     LLM_CHAT_TEMPLATE_FALCON_3,
     LLM_CHAT_TEMPLATE_FALCON_E,
     LLM_CHAT_TEMPLATE_ZEPHYR,
@@ -247,6 +248,7 @@ enum llm_chat_template {
     LLM_CHAT_TEMPLATE_GRANITE,
     LLM_CHAT_TEMPLATE_GIGACHAT,
     LLM_CHAT_TEMPLATE_MEGREZ,
+    LLM_CHAT_TEMPLATE_YANDEX,
     LLM_CHAT_TEMPLATE_LLAMA4,
     LLM_CHAT_TEMPLATE_BITNET,
     LLM_CHAT_TEMPLATE_DOTS1,
@@ -272,6 +274,7 @@ static const std::map<std::string, llm_chat_template> LLM_CHAT_TEMPLATES = {
     { "mistral-v3-tekken", LLM_CHAT_TEMPLATE_MISTRAL_V3_TEKKEN },
     { "mistral-v7",        LLM_CHAT_TEMPLATE_MISTRAL_V7        },
     { "phi3",              LLM_CHAT_TEMPLATE_PHI_3             },
+    { "phi4",              LLM_CHAT_TEMPLATE_PHI_4             },
     { "falcon3",           LLM_CHAT_TEMPLATE_FALCON_3          },
     { "falcon_e",          LLM_CHAT_TEMPLATE_FALCON_E          },
     { "zephyr",            LLM_CHAT_TEMPLATE_ZEPHYR            },
@@ -296,6 +299,7 @@ static const std::map<std::string, llm_chat_template> LLM_CHAT_TEMPLATES = {
     { "granite",           LLM_CHAT_TEMPLATE_GRANITE           },
     { "gigachat",          LLM_CHAT_TEMPLATE_GIGACHAT          },
     { "megrez",            LLM_CHAT_TEMPLATE_MEGREZ            },
+    { "yandex",            LLM_CHAT_TEMPLATE_YANDEX            },
     { "llama4",            LLM_CHAT_TEMPLATE_LLAMA4            },
     { "hunyuan-moe",       LLM_CHAT_TEMPLATE_HUNYUAN_MOE       },
     { "kimi-k2",           LLM_CHAT_TEMPLATE_KIMI_K2           },
@@ -2645,7 +2649,7 @@ bool  llama_kv_cache::llama_ckpt_mode_equal(llama_ckpt_data ckpt_type, int mode)
     return ckpt.selected_spec_mode == mode;
 }
 
-bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, int n_threads) {
+bool llama_kv_cache::per_step_alloc(const llama_model & model, ggml_backend_sched_t sched, int max_tokens, int n_threads) {
     GGML_UNUSED(n_threads); // used only by --numa shard placement
     if (ckpt.per_step_max_allocated >= max_tokens) {
 #ifdef GGML_NUMA_SHARD
@@ -2711,6 +2715,16 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
             }
         } else {
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
+            // with -nkvo the state is in RAM, but the snapshots are written on the GPU and the scheduler does not copy a source back
+            auto norm = model.layers[il].ssm_norm;
+            if (norm && ggml_backend_buffer_is_host(s_l[il]->buffer) && !ggml_backend_buffer_is_host(norm->buffer)) {
+                ggml_tensor op = {};
+                op.op = GGML_OP_DELTA_NET;
+                auto backend = ggml_backend_sched_get_backend_from_buffer(sched, norm->buffer);
+                if (backend && ggml_backend_supports_op(backend, &op)) {
+                    buft = ggml_backend_buffer_get_type(norm->buffer);
+                }
+            }
             buft_layers[buft].push_back({{il, -1}, buft});
         }
     }
@@ -2847,6 +2861,14 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
                                  (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
         host_copies->push_back({ (char *) s_l->data + slot_off,
                                  (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
+        return;
+    }
+    if (ggml_backend_buffer_is_host(s_l->buffer)) {
+        auto backend = ggml_backend_sched_get_backend_from_buffer(sched, per_step_ssm->buffer);
+        auto state = (char *)s_l->data + slot * s_l->nb[1];
+        ggml_backend_tensor_get_async(backend, per_step_conv, state, step * conv_bytes, conv_bytes);
+        ggml_backend_tensor_get_async(backend, per_step_ssm, state + conv_bytes, step * ssm_bytes, ssm_bytes);
+        backends_to_sync.insert(backend);
         return;
     }
     auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, s_l);
@@ -12373,7 +12395,7 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
     return true;
 }
 
-static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
+static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & model, ggml_backend_sched_t sched, llama_ckpt_data ckpt_type, int max_tokens, int n_threads) {
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_LFM2) {
         return ckpt_type.type == LLAMA_CHECKPOINT_SPEC && kv.checkpoint_alloc_shadows(ckpt_type) &&
             alloc_conv_windows(kv, model.hparams.n_shortconv_l_cache - 1, max_tokens);
@@ -12419,7 +12441,7 @@ static bool spec_ckpt_try_per_step(llama_kv_cache & kv, const llama_model & mode
     }
 
 
-    if (!kv.per_step_alloc(model, max_tokens, n_threads)) {
+    if (!kv.per_step_alloc(model, sched, max_tokens, n_threads)) {
         kv.save_per_step_ssm = false;
         return false;
     }
@@ -12543,7 +12565,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     const auto prepare_per_step = [&]() {
         return is_dsv4
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_PER_STEP, max_tokens)
-            : spec_ckpt_try_per_step(kv, ctx->model, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
+            : spec_ckpt_try_per_step(kv, ctx->model, ctx->sched, ckpt_type, max_tokens, (int) ctx->cparams.n_threads_batch);
     };
     const auto prepare_gpu_fallback = [&]() {
         // the standard Mamba-2 layout keeps the conv window in k_l; checkpoint_alloc_shadows
@@ -15761,7 +15783,7 @@ static llm_chat_template llama_chat_detect_template(const std::string & tmpl) {
         return tmpl.find(haystack) != std::string::npos;
     };
     if (tmpl_contains("<|im_start|>")) {
-        return LLM_CHAT_TEMPLATE_CHATML;
+        return tmpl_contains("<|im_sep|>") ? LLM_CHAT_TEMPLATE_PHI_4 : LLM_CHAT_TEMPLATE_CHATML;
     } else if (tmpl.find("mistral") == 0 || tmpl_contains("[INST]")) {
         if (tmpl_contains("[SYSTEM_PROMPT]")) {
             return LLM_CHAT_TEMPLATE_MISTRAL_V7;
@@ -15854,6 +15876,8 @@ static llm_chat_template llama_chat_detect_template(const std::string & tmpl) {
         return LLM_CHAT_TEMPLATE_GIGACHAT;
     } else if (tmpl_contains("<|role_start|>")) {
         return LLM_CHAT_TEMPLATE_MEGREZ;
+    } else if (tmpl_contains(" Ассистент:")) {
+        return LLM_CHAT_TEMPLATE_YANDEX;
     } else if (tmpl_contains("<role>ASSISTANT</role>") && tmpl_contains("'HUMAN'")) {
         return LLM_CHAT_TEMPLATE_BAILING;
     } else if (tmpl_contains("<role>ASSISTANT</role>") && tmpl_contains("\"HUMAN\"") && tmpl_contains("<think>")) {
@@ -15977,6 +16001,14 @@ static int32_t llama_chat_apply_template_internal(
         }
         if (add_ass) {
             ss << "<|assistant|>\n";
+        }
+    } else if (tmpl == LLM_CHAT_TEMPLATE_PHI_4) {
+        // Phi 4: like chatml, but with <|im_sep|> after the role and no newlines
+        for (auto message : chat) {
+            ss << "<|im_start|>" << message->role << "<|im_sep|>" << message->content << "<|im_end|>";
+        }
+        if (add_ass) {
+            ss << "<|im_start|>assistant<|im_sep|>";
         }
     } else if (tmpl == LLM_CHAT_TEMPLATE_FALCON_3) {
         // Falcon 3
@@ -16275,6 +16307,19 @@ static int32_t llama_chat_apply_template_internal(
 
         if (add_ass) {
             ss << "<|role_start|>assistant<|role_end|>";
+        }
+    } else if (tmpl == LLM_CHAT_TEMPLATE_YANDEX) {
+        // Yandex template ("\n\n" is defined as EOT token)
+        for (auto message : chat) {
+            std::string role(message->role);
+            if (role == "user") {
+                ss << " Пользователь: " << message->content << "\n\n";
+            } else if (role == "assistant") {
+                ss << " Ассистент: " << message->content << "\n\n";
+            }
+        }
+        if (add_ass) {
+            ss << " Ассистент:[SEP]";
         }
     }  else if (tmpl == LLM_CHAT_TEMPLATE_BAILING || tmpl == LLM_CHAT_TEMPLATE_BAILING_THINK) {
         // Bailing (Ling/Ring) template

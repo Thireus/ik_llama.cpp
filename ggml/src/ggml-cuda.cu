@@ -4857,7 +4857,7 @@ static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgrap
     auto fma = n[0];
     const int nt = fma->ne[2], hc = fma->ne[1];
     // hc_fma_rms_q8_1 has the launch shape of the grouped rms_norm for 2048 columns: 1024 threads, 2 columns each.
-    if (fma->ne[0] != 2048 || fma->ne[3] != 1 || i + 8 >= graph->n_nodes) return -1;
+    if (fma->src[3] || fma->ne[0] != 2048 || fma->ne[3] != 1 || i + 8 >= graph->n_nodes) return -1;
     auto flat = n[1], norm = n[2], down = n[3];
     if (flat->op != GGML_OP_RESHAPE || flat->src[0] != fma || flat->ne[0] != hc*fma->ne[0] || flat->ne[1] != nt ||
             norm->op != GGML_OP_FUSED_RMS_NORM || norm->src[0] != flat || norm->op_params[1] != hc ||
@@ -5860,6 +5860,14 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #ifdef USE_CUDA_GRAPH
 
 static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+    // The backend scheduler computes the graph structure hash once while
+    // splitting the graph (ggml_backend_sched_split_graph) and stores it in
+    // cgraph->graph_hash. Use it as the cache key instead of re-hashing the
+    // whole graph on every compute call. Graphs that did not come through the
+    // scheduler keep the old node-pointer key.
+    if (cgraph->graph_hash != 0) {
+        return (const void *) (uintptr_t) cgraph->graph_hash;
+    }
     return cgraph->nodes[0];
 }
 
@@ -6440,6 +6448,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                 }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F16:
+                    case GGML_TYPE_BF16:
                     case GGML_TYPE_F32:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:

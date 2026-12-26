@@ -7434,6 +7434,19 @@ struct ggml_tensor * ggml_fma(
     return ggml_fma_impl(ctx, c, a, b, false);
 }
 
+struct ggml_tensor * ggml_fma_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * s,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b) {
+    GGML_ASSERT(s->ne[0] == 1 && ggml_can_repeat(s, c));
+    GGML_ASSERT(s->type == GGML_TYPE_F32 || s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_BF16);
+    struct ggml_tensor * result = ggml_fma_impl(ctx, c, a, b, false);
+    result->src[3] = s;
+    return result;
+}
+
 struct ggml_tensor * ggml_fma_inplace(
             struct ggml_context * ctx,
             struct ggml_tensor  * c,
@@ -11249,7 +11262,7 @@ struct ggml_tensor * ggml_indexer_topk(
     GGML_ASSERT(k->ne[2] == 1 && k->ne[3] == 1);
     GGML_ASSERT(k->ne[0] == q->ne[0]);
     GGML_ASSERT(group_size >= 0);
-    GGML_ASSERT(q->ne[2] == mask->ne[1]);
+    GGML_ASSERT(q->ne[2] <= mask->ne[1]);
     GGML_ASSERT(q->ne[1] == w->ne[0]);
     GGML_ASSERT(q->ne[2] == w->ne[1]);
     if (select_groups) {
@@ -15917,6 +15930,7 @@ static void ggml_compute_forward_fma_f32(
     const struct ggml_tensor * c = dst->src[0];
     const struct ggml_tensor * a = dst->src[1];
     const struct ggml_tensor * b = dst->src[2];
+    const struct ggml_tensor * s = dst->src[3];
 
     GGML_ASSERT(ggml_can_repeat(a, c) && ggml_can_repeat(b, c) && ggml_are_same_shape(c, dst));
     GGML_ASSERT(a->ne[0] == c->ne[0]);
@@ -15952,7 +15966,18 @@ static void ggml_compute_forward_fma_f32(
         const float * da  = (const float *)((const char *)a->data + i13*a->nb[3] + i12*a->nb[2] + i11*a->nb[1]);
         const float * db  = (const float *)((const char *)b->data + i23*b->nb[3] + i22*b->nb[2] + i21*b->nb[1]);
               float * dr  = (      float *)((      char *)dst->data + i03*dst->nb[3] + i02*dst->nb[2] + i01*dst->nb[1]);
-        if (b->ne[0] == 1) {
+        if (s) {
+            const char * ds = (const char *)s->data + (i03 % s->ne[3])*s->nb[3] + (i02 % s->ne[2])*s->nb[2] + (i01 % s->ne[1])*s->nb[1];
+            const float scale = s->type == GGML_TYPE_F32 ? *(const float *)ds :
+                                s->type == GGML_TYPE_F16 ? GGML_FP16_TO_FP32(*(const ggml_fp16_t *)ds) :
+                                                           GGML_BF16_TO_FP32(*(const ggml_bf16_t *)ds);
+            if (b->ne[0] == 1) {
+                const float bv = db[0];
+                for (int j = 0; j < n; ++j) dr[j] = da[j] * bv + dc[j] * scale;
+            } else {
+                for (int j = 0; j < n; ++j) dr[j] = da[j] * db[j] + dc[j] * scale;
+            }
+        } else if (b->ne[0] == 1) {
             for (int j = 0; j < n; ++j) dr[j] = dc[j] + da[j] * db[0];
         } else {
             for (int j = 0; j < n; ++j) dr[j] = dc[j] + da[j] * db[j];
@@ -31467,6 +31492,7 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
 
     *cgraph = (struct ggml_cgraph) {
         /*.uid          =*/ 0ull,
+        /*.graph_hash   =*/ 0ull,
         /*.size         =*/ size,
         /*.n_nodes      =*/ 0,
         /*.n_leafs      =*/ 0,
@@ -31490,6 +31516,7 @@ struct ggml_cgraph * ggml_new_graph(struct ggml_context * ctx) {
 struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1) {
     struct ggml_cgraph cgraph = {
         /*.uid          =*/ 0ull,
+        /*.graph_hash   =*/ 0ull,
         /*.size         =*/ 0,
         /*.n_nodes      =*/ i1 - i0,
         /*.n_leafs      =*/ 0,
@@ -31512,6 +31539,7 @@ void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
     dst->n_leafs = src->n_leafs;
     dst->n_nodes = src->n_nodes;
     dst->order   = src->order;
+    dst->graph_hash = src->graph_hash;
 
     for (int i = 0; i < src->n_leafs; ++i) {
         dst->leafs[i] = src->leafs[i];
@@ -31556,6 +31584,7 @@ void ggml_graph_reset(struct ggml_cgraph * cgraph) {
 void ggml_graph_clear(struct ggml_cgraph * cgraph) {
     cgraph->n_leafs = 0;
     cgraph->n_nodes = 0;
+    cgraph->graph_hash = 0;
     ggml_hash_set_reset(&cgraph->visited_hash_set);
 }
 
