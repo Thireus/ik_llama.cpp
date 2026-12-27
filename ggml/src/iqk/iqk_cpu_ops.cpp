@@ -1107,7 +1107,6 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
     auto topk = dst->src[1];
     GGML_ASSERT(mask->ne[0] >= topk->ne[0]);
     GGML_ASSERT(mask->ne[1] >= topk->ne[1] && mask->ne[2] == topk->ne[2] && mask->ne[3] == topk->ne[3]);
-    GGML_ASSERT(ggml_are_same_shape(mask, dst));
     GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
     GGML_ASSERT(topk->type == GGML_TYPE_I32);
     GGML_ASSERT(mask->type == dst->type);
@@ -1122,6 +1121,45 @@ void iqk_mask_topk(struct ggml_tensor * dst, int ith, int nth) {
 
     int n = dst->ne[0];
     int nidx = topk->ne[0];
+    int ne00 = mask->ne[0];
+
+    if (dst->op_params[0] == 1) {
+        GGML_ASSERT(dst->ne[0] >= topk->ne[0] && dst->ne[1] == mask->ne[1] && dst->ne[2] == mask->ne[2] && dst->ne[3] == mask->ne[3]);
+        for (int ir = first; ir < last; ++ir) {
+            int i3 = ir/(dst->ne[1]*dst->ne[2]);
+            int i2 = (ir - i3*dst->ne[1]*dst->ne[2])/dst->ne[1];
+            int i1 = ir - i3*dst->ne[1]*dst->ne[2] - i2*dst->ne[1];
+            auto idx = (const int *)((const char *)topk->data + topk->nb[1]*i1 + topk->nb[2]*i2 + topk->nb[3]*i3);
+            if (dst->type == GGML_TYPE_F16) {
+                auto y = (ggml_half *)((char *)dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+                if (i1 >= topk->ne[1] || i2 >= topk->ne[2] || i3 >= topk->ne[3]) {
+                    for (int j = 0; j < n; ++j) y[j] = hinf;
+                    continue;
+                }
+                auto M = (const ggml_half *)((char *)mask->data + mask->nb[1]*i1 + mask->nb[2]*i2 + mask->nb[3]*i3);
+                for (int j = 0; j < nidx; ++j) {
+                    int i = idx[j];
+                    y[j] = i >= 0 && i < ne00 ? M[i] : hinf;
+                }
+                for (int j = nidx; j < n; ++j) y[j] = hinf;
+            } else {
+                auto y = (float *)((char *)dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]);
+                if (i1 >= topk->ne[1] || i2 >= topk->ne[2] || i3 >= topk->ne[3]) {
+                    for (int j = 0; j < n; ++j) y[j] = -INFINITY;
+                    continue;
+                }
+                auto M = (const float *)((char *)mask->data + mask->nb[1]*i1 + mask->nb[2]*i2 + mask->nb[3]*i3);
+                for (int j = 0; j < nidx; ++j) {
+                    int i = idx[j];
+                    y[j] = i >= 0 && i < ne00 ? M[i] : -INFINITY;
+                }
+                for (int j = nidx; j < n; ++j) y[j] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    GGML_ASSERT(ggml_are_same_shape(mask, dst));
 
     for (int ir = first; ir < last; ++ir) {
         int i3 = ir/(dst->ne[1]*dst->ne[2]);
