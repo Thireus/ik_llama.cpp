@@ -3632,7 +3632,7 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
         iqk_quantize_any(int(t->type), int(new_type),
                 t->ne[0], t->ne[1], t->ne[2], t->ne[3],
                 t->nb[0], t->nb[1], t->nb[2], t->nb[3],
-                tensor_data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, ith, nthread);
+                tensor_data, new_data, work.data(), tt_orig.to_float, tt_new.from_float, n_interleaved, ith, nthread);
     };
     std::vector<std::thread> workers(nthread-1);
     for (int it = 0; it < nthread-1; ++it) workers[it] = std::thread(compute, it);
@@ -6807,6 +6807,16 @@ static void llama_set_qsa_multi(llama_context & lctx, const llama_batch & batch,
     lctx.qsa_pooled_stale = false;
 }
 
+// Pooled embeddings: the output row of every sequence of the batch, in order of first appearance.
+// The sequence id itself cannot be the row, it can be larger than the number of tokens (a short text in a slot with a high id).
+static std::unordered_map<llama_seq_id, int> llama_pooled_rows(const llama_batch & batch) {
+    std::unordered_map<llama_seq_id, int> rows;
+    for (int i = 0; i < batch.n_tokens; ++i) {
+        rows.emplace(batch.seq_id[i][0], (int) rows.size());
+    }
+    return rows;
+}
+
 static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
     //
     // set input data
@@ -8094,13 +8104,11 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         float * data = (float *) lctx.inp_mean->data;
         memset(lctx.inp_mean->data, 0, n_tokens * n_tokens * ggml_element_size(lctx.inp_mean));
 
+        const auto rows = llama_pooled_rows(batch);
+
         std::vector<uint64_t> sum(n_tokens, 0);
         for (int i = 0; i < n_tokens; ++i) {
-            const llama_seq_id seq_id = batch.seq_id[i][0];
-
-            GGML_ASSERT(seq_id < n_tokens && "seq_id cannot be larger than n_tokens with pooling_type == MEAN");
-
-            sum[seq_id] += 1;
+            sum[rows.at(batch.seq_id[i][0])] += 1;
         }
 
         std::vector<float> div(n_tokens, 0.0f);
@@ -8112,8 +8120,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
         }
 
         for (int i = 0; i < n_tokens; ++i) {
-            const llama_seq_id seq_id = batch.seq_id[i][0];
-            data[seq_id*n_tokens + i] = div[seq_id];
+            const int row = rows.at(batch.seq_id[i][0]);
+            data[row*n_tokens + i] = div[row];
         }
     }
 
@@ -8125,15 +8133,13 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         uint32_t * data = (uint32_t *) lctx.inp_cls->data;
         memset(lctx.inp_cls->data, 0, n_tokens * ggml_element_size(lctx.inp_cls));
+        const auto rows = llama_pooled_rows(batch);
 
         for (int i = 0; i < n_tokens; ++i) {
-            const llama_seq_id seq_id = batch.seq_id[i][0];
-            const llama_pos    pos    = batch.pos[i];
-
-            GGML_ASSERT(seq_id < n_tokens && "seq_id cannot be larger than n_tokens with pooling_type == CLS");
+            const llama_pos pos = batch.pos[i];
 
             if (pos == 0) {
-                data[seq_id] = i;
+                data[rows.at(batch.seq_id[i][0])] = i;
             }
         }
     }
@@ -8146,19 +8152,18 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 
         uint32_t * data = (uint32_t *) lctx.inp_cls->data;
         memset(lctx.inp_cls->data, 0, n_tokens * ggml_element_size(lctx.inp_cls));
+        const auto rows = llama_pooled_rows(batch);
 
         std::vector<int> last_pos(n_tokens, -1);
         std::vector<int> last_row(n_tokens, -1);
 
         for (int i = 0; i < n_tokens; ++i) {
-            const llama_seq_id seq_id = batch.seq_id[i][0];
-            const llama_pos    pos    = batch.pos[i];
+            const int       row = rows.at(batch.seq_id[i][0]);
+            const llama_pos pos = batch.pos[i];
 
-            GGML_ASSERT(seq_id < n_tokens && "seq_id cannot be larger than n_tokens with pooling_type == LAST");
-
-            if (pos >= last_pos[seq_id]) {
-                last_pos[seq_id] = pos;
-                last_row[seq_id] = i;
+            if (pos >= last_pos[row]) {
+                last_pos[row] = pos;
+                last_row[row] = i;
             }
         }
 
@@ -9561,13 +9566,9 @@ static int llama_decode_internal(
                         auto & embd_seq_out = lctx.embd_seq;
                         embd_seq_out.clear();
 
-                        for (uint32_t i = 0; i < n_tokens; i++) {
-                            const llama_seq_id seq_id = u_batch.seq_id[i][0];
-                            if (embd_seq_out.find(seq_id) != embd_seq_out.end()) {
-                                continue;
-                            }
+                        for (const auto & [seq_id, row] : llama_pooled_rows(u_batch)) {
                             embd_seq_out[seq_id].resize(n_embd);
-                            ggml_backend_tensor_get_async(backend_embd, embd, embd_seq_out[seq_id].data(), (n_embd*seq_id)*sizeof(float), n_embd*sizeof(float));
+                            ggml_backend_tensor_get_async(backend_embd, embd, embd_seq_out[seq_id].data(), (n_embd*row)*sizeof(float), n_embd*sizeof(float));
                         }
                     } break;
                 case LLAMA_POOLING_TYPE_UNSPECIFIED:
@@ -9827,13 +9828,9 @@ static int llama_encode_internal(
                             auto & embd_seq_out = lctx.embd_seq;
                             embd_seq_out.clear();
 
-                            for (uint32_t i = 0; i < n_tokens; i++) {
-                                const llama_seq_id seq_id = batch.seq_id[i][0];
-                                if (embd_seq_out.find(seq_id) != embd_seq_out.end()) {
-                                    continue;
-                                }
+                            for (const auto & [seq_id, row] : llama_pooled_rows(batch)) {
                                 embd_seq_out[seq_id].resize(n_embd);
-                                ggml_backend_tensor_get_async(backend_embd, embd, embd_seq_out[seq_id].data(), (n_embd*seq_id)*sizeof(float), n_embd*sizeof(float));
+                                ggml_backend_tensor_get_async(backend_embd, embd, embd_seq_out[seq_id].data(), (n_embd*row)*sizeof(float), n_embd*sizeof(float));
                             }
                         } break;
                     case LLAMA_POOLING_TYPE_UNSPECIFIED:
