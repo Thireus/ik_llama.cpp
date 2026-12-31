@@ -302,10 +302,7 @@ struct common_speculative_state_mtp : public common_speculative_state {
         , ctx_mtp(ctx_mtp)
         , constant_draft_positions(constant_draft_positions)
     {
-        struct common_params_sampling sparams;
-        sparams.samplers_sequence = {
-            llama_sampler_type::DIST,
-        };
+        common_params_sampling sparams = { .samplers_sequence = { llama_sampler_type::DIST } };
         smpl = common_sampler_init(llama_get_model(ctx_mtp), sparams);
         llama_set_mtp_target_context(ctx_mtp, ctx_tgt);
         n_embd = llama_mtp_state_n_embd(ctx_mtp);
@@ -426,11 +423,12 @@ struct common_speculative_state_draft : public common_speculative_state {
         batch = llama_batch_init(llama_n_batch(ctx_dft), 0, 1);
         smpl = nullptr;
         {
-            struct common_params_sampling params;
-            params.top_k = 10;
-            params.samplers_sequence = {
-                llama_sampler_type::TOP_K,
-                llama_sampler_type::DIST, // needed to get probabilities
+            common_params_sampling params = {
+                .top_k = 10,
+                .samplers_sequence = {
+                    llama_sampler_type::TOP_K,
+                    llama_sampler_type::DIST, // needed to get probabilities
+                },
             };
             smpl = common_sampler_init(llama_get_model(ctx_dft), params);
         }
@@ -1388,6 +1386,10 @@ common_speculative * common_speculative_init(
                 return nullptr;
             }
 
+            if (common_speculative_is_dflash2(params.model_dft)) {
+                params.p_min = 0.5f;
+            }
+
             cparams_dft.n_ctx = (uint32_t) effective_draft_ctx;
             cparams_dft.dflash_query_capacity = query_capacity;
         }
@@ -2027,7 +2029,7 @@ common_speculative_draft_result common_speculative_draft_ex(
         : COMMON_SPECULATIVE_TYPE_NONE;
     result.target_only = spec != nullptr && spec->last_step_target_only;
 
-    if (spec != nullptr && spec->curr_impl != nullptr &&
+    if (spec != nullptr && spec->curr_impl != nullptr && !result.target_only &&
             spec->curr_impl->type == COMMON_SPECULATIVE_TYPE_DFLASH) {
         if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
             result.proposal_dists = dflash_state->proposal_dists;
@@ -3088,7 +3090,8 @@ void common_speculative_clear_sequence_hidden(common_speculative * spec, llama_s
 void common_speculative_clear_sequence(
         common_speculative * spec,
         llama_seq_id seq_id,
-        bool clear_companion_ctx) {
+        bool clear_companion_ctx,
+        bool keep_dflash_window) {
     if (spec != nullptr) {
         spec->checkpoint.clear();
         spec->curr_impl = nullptr;
@@ -3097,7 +3100,9 @@ void common_speculative_clear_sequence(
         spec->last_step_target_only = false;
     }
 
-    common_speculative_clear_sequence_hidden(spec, seq_id);
+    if (!keep_dflash_window || common_speculative_get_dflash_state(spec) == nullptr) {
+        common_speculative_clear_sequence_hidden(spec, seq_id);
+    }
 
     if (clear_companion_ctx) {
         if (auto * ctx_mtp = common_speculative_get_companion_ctx(spec); ctx_mtp != nullptr) {
@@ -3106,11 +3111,18 @@ void common_speculative_clear_sequence(
     }
 }
 
+void common_speculative_trim_dflash_window(common_speculative * spec, llama_pos pos_begin) {
+    if (auto * dflash_state = common_speculative_get_dflash_state(spec); dflash_state != nullptr) {
+        dflash_trim_target_window(*dflash_state, pos_begin);
+    }
+}
+
 bool common_speculative_trim_sequence(
         common_speculative * spec,
         llama_context * ctx,
         llama_seq_id seq_id,
         llama_pos pos_begin) {
+    common_speculative_trim_dflash_window(spec, pos_begin);
     const bool target_trimmed = llama_kv_cache_seq_rm(ctx, seq_id, pos_begin, -1);
     if (auto * ctx_mtp = common_speculative_get_companion_ctx(spec); ctx_mtp != nullptr) {
         return target_trimmed && llama_kv_cache_seq_rm(ctx_mtp, seq_id, pos_begin, -1);

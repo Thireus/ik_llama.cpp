@@ -11996,9 +11996,11 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
         case LLM_ARCH_MISTRAL3:
         case LLM_ARCH_GLM_DSA:
         case LLM_ARCH_MISTRAL4:
-        case LLM_ARCH_DFLASH:
         case LLM_ARCH_MUSE_GLIMMER:
             return LLAMA_ROPE_TYPE_NORM;
+
+        case LLM_ARCH_DFLASH:
+            return model->hparams.dflash_dsv4 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_GLM4:
         case LLM_ARCH_BAILINGMOE3:
@@ -15536,6 +15538,11 @@ void llama_set_abort_callback(struct llama_context * ctx, bool (*abort_callback)
 }
 
 void llama_set_embeddings(struct llama_context * ctx, bool embeddings) {
+    if (ctx->cparams.embeddings != embeddings) {
+        // the graphs of the two modes end differently (pooling or the LM head): do not reuse the previous one
+        ctx->prev.reset();
+        ctx->prev_mtp.reset();
+    }
     ctx->cparams.embeddings = embeddings;
 }
 
