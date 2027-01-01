@@ -3384,7 +3384,13 @@ static __global__ void k_simple_gemm_T(int n, int nx, const src_t * x, const flo
         auto y2 = (const float2 *)y;
         float2 sum2 = {};
         for (int j = threadIdx.x; j < n/2; j += blockDim.x) {
+#if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+            // CUDA 12.0 has no __bfloat1622float2() for architectures older than sm_80
+            const nv_bfloat162 x2j = x2[j];
+            float2 val = make_float2(__bfloat162float(x2j.x), __bfloat162float(x2j.y));
+#else
             float2 val = __bfloat1622float2(x2[j]);
+#endif
             sum2.x = fmaf(val.x, y2[j].x, sum2.x);
             sum2.y = fmaf(val.y, y2[j].y, sum2.y);
         }
@@ -5172,8 +5178,18 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                         cgraph->nodes[i+3]->op == GGML_OP_ARGSORT &&
                         cgraph->nodes[i+4]->op == GGML_OP_VIEW &&
                         cgraph->nodes[i+5]->op == GGML_OP_GET_ROWS && ops_are_same_device(cgraph, i, i+5)) {
-                        cuda_glm45moe_experts(ctx, cgraph->nodes[i+5], cgraph->nodes[i+4]);
-                        i += 5;
+                        if (i + 10 < cgraph->n_nodes &&
+                            cgraph->nodes[i+6]->op == GGML_OP_RESHAPE && cgraph->nodes[i+6]->src[0] == cgraph->nodes[i+5] &&
+                            cgraph->nodes[i+7]->op == GGML_OP_SUM_ROWS && cgraph->nodes[i+7]->src[0] == cgraph->nodes[i+6] &&
+                            cgraph->nodes[i+8]->op == GGML_OP_DIV && cgraph->nodes[i+8]->src[1] == cgraph->nodes[i+7] &&
+                            cgraph->nodes[i+9]->op == GGML_OP_RESHAPE && cgraph->nodes[i+9]->src[0] == cgraph->nodes[i+8] &&
+                            cgraph->nodes[i+10]->op == GGML_OP_SCALE && cgraph->nodes[i+10]->src[0] == cgraph->nodes[i+9]) {
+                            cuda_glm45moe_experts(ctx, cgraph->nodes[i+10], cgraph->nodes[i+4]);
+                            i += 10;
+                        } else {
+                            cuda_glm45moe_experts(ctx, cgraph->nodes[i+5], cgraph->nodes[i+4]);
+                            i += 5;
+                        }
                     }
                     else if (fusion && i + 4 < cgraph->n_nodes &&
                         cgraph->nodes[i+1]->op == GGML_OP_RESHAPE &&
