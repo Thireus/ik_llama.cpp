@@ -254,10 +254,10 @@ bool common_params_speculative::needs_dft_model() const {
 }
 
 void common_params_speculative::clear_dft() {
-    if (model_dft != nullptr) {
+    if (model_dft != nullptr && has_dft()) {
         llama_free_model(model_dft);
-        model_dft = nullptr;
     }
+    model_dft = nullptr;
 
     model.clear();
     params.clear();
@@ -325,7 +325,7 @@ bool common_speculative_validate_chain(const common_params_speculative & params,
             return fail("speculative stage has n_min greater than n_max");
         }
 
-        if ((stage.type == COMMON_SPECULATIVE_TYPE_DRAFT || common_speculative_type_is_dflash_family(stage.type)) && !params.has_dft()) {
+        if (common_speculative_type_is_dflash_family(stage.type) && !params.has_dft()) {
             return fail(common_speculative_type_to_str(stage.type) + " speculative stage requires a draft model (-md/--model-draft)");
         }
 
@@ -2776,6 +2776,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.logits_all = true;
         return true;
     }
+    if (arg == "--ppl-state") {
+        CHECK_ARG
+        params.ppl_state_file = argv[i];
+        return true;
+    }
     if (arg == "--ppl-stride") {
         CHECK_ARG
         params.ppl_stride = std::stoi(argv[i]);
@@ -3691,6 +3696,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "number of tasks to use when computing the multiple choice score (default: %zu)", params.multiple_choice_tasks });
     options.push_back({ "perplexity",  "       --kl-divergence",        "computes KL-divergence to logits provided via --kl-divergence-base" });
     options.push_back({ "perplexity",  "       --ppl-stride N",         "stride for perplexity calculation (default: %d)", params.ppl_stride });
+    options.push_back({ "perplexity",  "       --ppl-state FILE",       "save/resume per-chunk perplexity state in FILE" });
     options.push_back({ "perplexity",  "       --ppl-output-type {0,1}",
                                                                         "output type for perplexity calculation (default: %d)", params.ppl_output_type });
 
@@ -3797,7 +3803,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "layer range to apply the control vector(s) to, start and end inclusive" });
     options.push_back({ "*",           "-m,    --model FNAME",          "model path (default: models/$filename with filename from --hf-file\n"
                                                                         "or --model-url if set, otherwise %s)", DEFAULT_MODEL_PATH });
-    options.push_back({ "*",           "-md,   --model-draft FNAME",    "draft model for speculative decoding (default: unused)" });
+    options.push_back({ "*",           "-md,   --model-draft FNAME",    "draft model for speculative decoding (default: unused). A looped Dory 2.0 doesn't need it for --spec-type draft" });
     options.push_back({ "*",           "-mu,   --model-url MODEL_URL",  "model download url (default: unused)" });
     options.push_back({ "*",           "-hfr,  --hf-repo REPO",         "Hugging Face model repository (default: unused)" });
     options.push_back({ "*",           "-hff,  --hf-file FILE",         "Hugging Face model file (default: unused)" });
@@ -4834,6 +4840,7 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.merge_qkv       = params.merge_qkv;
     mparams.merge_up_gate_exps = params.merge_up_gate_exps;
     mparams.mtp             = params.has_mtp || params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_MTP);
+    mparams.loop_draft      = params.speculative.has_stage_type(COMMON_SPECULATIVE_TYPE_DRAFT) && !params.speculative.has_dft();
     mparams.dsa             = params.dsa;
     mparams.nvfp4_precision = params.nvfp4_precision;
     mparams.fp8_precision = params.fp8_precision;

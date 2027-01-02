@@ -844,11 +844,12 @@ bool llama_context::update_cache_copies() {
         return false;
     }
     for (int il = 0; il < n_layer; ++il) {
-        if (!layer_has_attention_kv(il) || kv_self.k_l[il] == nullptr) {
+        const int slot = model.hparams.kv_slot(il);
+        if (!layer_has_attention_kv(il) || kv_self.k_l[slot] == nullptr) {
             continue;
         }
         const int32_t cache_head = kv_self.is_compacted(il) ? (int32_t) kv_self.head_swa : (int32_t) kv_self.head;
-        auto kl = (ggml_split_tensor_t *)kv_self.k_l[il]->extra;
+        auto kl = (ggml_split_tensor_t *)kv_self.k_l[slot]->extra;
         if (kl) {
             GGML_ASSERT(model.split_mode == LLAMA_SPLIT_MODE_GRAPH);
             GGML_ASSERT(model.splits.size() > 1);
@@ -881,21 +882,21 @@ bool llama_context::update_cache_copies() {
             }
         } else {
             auto& c = cache_copies[2*il+0];
-            if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.k_l[il]) {
+            if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.k_l[slot]) {
                 printf("%s: K has no copy or is not a copy in layer %d\n", __func__, il);
                 return false;
             }
             c.cpy->view_offs = cache_head*c.step;
-            c.cpy->src[1]->data = (char *)kv_self.k_l[il]->data + c.cpy->view_offs;
+            c.cpy->src[1]->data = (char *)kv_self.k_l[slot]->data + c.cpy->view_offs;
             c.cpy->data = c.cpy->src[1]->data;
-            if (!kv_self.v_l.empty() && kv_self.v_l[il]) {
+            if (!kv_self.v_l.empty() && kv_self.v_l[slot]) {
                 auto& c = cache_copies[2*il+1];
-                if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.v_l[il]) {
+                if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.v_l[slot]) {
                     printf("%s: V has no copy or is not a copy in layer %d\n", __func__, il);
                     return false;
                 }
                 c.cpy->view_offs = cache_head*c.step;
-                c.cpy->src[1]->data = (char *)kv_self.v_l[il]->data + c.cpy->view_offs;
+                c.cpy->src[1]->data = (char *)kv_self.v_l[slot]->data + c.cpy->view_offs;
                 c.cpy->data = c.cpy->src[1]->data;
             }
         }
@@ -1586,7 +1587,8 @@ static bool llama_kv_cache_init(
     int n_kv_active_layers = 0;
     const int n_mtp_first_layer = hparams.n_layer - hparams.nextn_predict_layers;
     for (int i = 0; i < (int) n_layer; i++) {
-        if (model.arch == LLM_ARCH_DORY && i%2 != 0) {
+        if ((model.arch == LLM_ARCH_DORY && i%2 != 0) ||
+            (model.arch == LLM_ARCH_DORY2 && !hparams.is_recurrent(i) && (hparams.n_head_kv(i) == 0 || hparams.kv_slot(i) != (uint32_t) i))) {
             cache.k_l.push_back(nullptr);
             cache.v_l.push_back(nullptr);
             continue;
@@ -4751,6 +4753,164 @@ static void llm_fold_dory_scales(llama_model & model) {
             __func__, todo.size());
 }
 
+// Dory 2.0: the loop conditioning depends only on the weights, the loop count and the loop index.
+// The file keeps the convolution channels as v, k, q; delta_net::build_qkv() reads them as q, k, v.
+static void llm_prepare_dory2(llama_model & model) {
+    const auto & hparams = model.hparams;
+    const int n_loops = hparams.n_loops;
+    const bool no_data = !model.output_norm->buffer; // --dry-run
+    const LLM_TN tn(model.arch);
+
+    auto read = [&](llm_tensor id, const char * suffix, int il = -1) {
+        const auto * t = llama_get_model_tensor(&model, tn(id, suffix, il).c_str());
+        if (no_data) {
+            return std::vector<float>(ggml_nelements(t));
+        }
+        std::vector<char> raw(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+        std::vector<float> values(ggml_nelements(t));
+        if (t->type == GGML_TYPE_F32) {
+            std::memcpy(values.data(), raw.data(), raw.size());
+        } else {
+            const auto to_float = ggml_internal_get_type_traits(t->type).to_float;
+            for (int i = 0; i < ggml_nrows(t); ++i) {
+                to_float(raw.data() + i*t->nb[1], values.data() + i*t->ne[0], t->ne[0]);
+            }
+        }
+        return values;
+    };
+    auto head = [&](llm_tensor id, const std::vector<float> & x, float offset = 0.0f, int il = -1) {
+        const auto m = read(id, "weight", il);
+        auto y = read(id, "bias", il);
+        for (int j = 0; j < (int) y.size(); ++j) {
+            y[j] += offset + std::inner_product(x.begin(), x.end(), m.begin() + j*x.size(), 0.0f);
+        }
+        return y;
+    };
+    auto mul = [](std::vector<float> x, const std::vector<float> & y) {
+        for (int i = 0; i < (int) x.size(); ++i) x[i] *= y[i];
+        return x;
+    };
+
+    std::vector<std::vector<float>> cond(n_loops);
+    const int n_freq = hparams.loop_cond_size / 2;
+    const float budget = std::min(1.0f, float(n_loops) / hparams.loop_cond_max_loops);
+    for (int t = 0; t < n_loops; ++t) {
+        std::vector<float> emb;
+        for (float value : { float(t + 1) / n_loops, budget }) {
+            for (bool is_sin : { false, true }) {
+                for (int i = 0; i < n_freq; ++i) {
+                    const float arg = 100.0f * value * std::exp(-std::log(100.0f) * i / n_freq);
+                    emb.push_back(is_sin ? std::sin(arg) : std::cos(arg));
+                }
+            }
+        }
+        auto h = head(LLM_TENSOR_LOOP_COND_UP, emb);
+        for (auto & v : h) v /= 1.0f + std::exp(-v);
+        cond[t] = head(LLM_TENSOR_LOOP_COND_DOWN, h);
+    }
+
+    struct vector_data { ggml_tensor ** dst; std::vector<float> values; };
+    std::map<ggml_backend_buffer_type_t, std::vector<vector_data>> pending;
+
+    int t = -1;
+    for (int il = 0; il < (int) model.layers.size(); ++il) {
+        auto & layer = model.layers[il];
+        const int ip = hparams.phys_layer(il);
+        auto & out = pending[no_data ? model.buft_layer[il].buft : ggml_backend_buffer_get_type(layer.attn_norm->buffer)];
+        if (layer.ssm_conv1d) {
+            auto conv = read(LLM_TENSOR_SSM_CONV1D, "weight", ip);
+            const auto gdp = hparams.gdp_dims();
+            std::rotate(conv.begin(), conv.begin() + hparams.ssm_d_conv*gdp.v_width, conv.end());
+            std::rotate(conv.begin(), conv.begin() + hparams.ssm_d_conv*gdp.k_width, conv.begin() + hparams.ssm_d_conv*(gdp.k_width + gdp.q_width));
+            out.push_back({ &layer.ssm_conv1d, std::move(conv) });
+        }
+        if (ip < (int) hparams.loop_start) {
+            continue;
+        }
+        t += ip == (int) hparams.loop_start;
+        const auto & c = cond[t];
+        out.push_back({ &layer.attn_norm,          mul(read(LLM_TENSOR_ATTN_NORM, "weight", ip), head(LLM_TENSOR_LOOP_GAMMA, c, 1.0f, ip)) });
+        out.push_back({ &layer.attn_norm_b,        head(LLM_TENSOR_LOOP_BETA, c, 0.0f, ip) });
+        out.push_back({ &layer.loop_branch_scale,  head(LLM_TENSOR_LOOP_GATE, c, 1.0f, ip) });
+        out.push_back({ &layer.loop_adapter_scale, head(LLM_TENSOR_LOOP_ADAPTER_GATE, c, 0.0f, ip) });
+        if (ip == (int) hparams.loop_start) {
+            auto rate = read(LLM_TENSOR_STATE_ALPHA, "weight");
+            for (auto & v : rate) v = std::log1p(std::exp(v));
+            out.push_back({ &layer.loop_state_rate, mul(rate, head(LLM_TENSOR_LOOP_EXIT_GATE, c, t == 0 ? 1.0f : 0.0f)) });
+            if (t > 0) {
+                out.push_back({ &layer.loop_entry_norm,   mul(read(LLM_TENSOR_LOOP_ENTRY_NORM, "weight"), head(LLM_TENSOR_LOOP_ENTRY_GAMMA, c, 1.0f)) });
+                out.push_back({ &layer.loop_entry_norm_b, head(LLM_TENSOR_LOOP_ENTRY_BETA, c) });
+                out.push_back({ &layer.loop_input_scale,  head(LLM_TENSOR_LOOP_INPUT_MIX,  c) });
+            }
+        }
+    }
+
+    for (auto & [buft, vectors] : pending) {
+        auto ctx = ggml_init({ vectors.size()*ggml_tensor_overhead(), nullptr, true });
+        model.ctxs.push_back(ctx);
+        for (auto & v : vectors) {
+            *v.dst = *v.dst ? ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, (*v.dst)->ne) : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, v.values.size());
+        }
+        if (no_data) {
+            continue;
+        }
+        auto buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) {
+            throw std::runtime_error("dory2: failed to allocate the loop conditioning vectors");
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        model.bufs.push_back(buf);
+        for (auto & v : vectors) {
+            ggml_backend_tensor_set(*v.dst, v.values.data(), 0, ggml_nbytes(*v.dst));
+        }
+    }
+}
+
+static std::unique_ptr<llama_model> llm_make_dory2_loop_draft(const llama_model & model) {
+    const auto & hp = model.hparams;
+    auto draft = std::make_unique<llama_model>();
+
+    draft->arch            = model.arch;
+    draft->hparams         = hp;
+    draft->vocab           = model.vocab;
+    draft->tensors_by_name = model.tensors_by_name;
+    draft->swa_compress    = model.swa_compress;
+    draft->split_mode      = model.split_mode;
+    draft->main_gpu        = model.main_gpu;
+    draft->n_gpu_layers    = model.n_gpu_layers;
+    draft->rpc_servers     = model.rpc_servers;
+    draft->devices         = model.devices;
+    draft->splits          = model.splits;
+    draft->tensor_overrides     = model.tensor_overrides;
+    draft->default_layer_device = model.default_layer_device;
+    draft->buft_layer      = model.buft_layer;
+    draft->layers          = model.layers;
+    draft->tok_embd        = model.tok_embd;
+    draft->output_norm     = model.output_norm;
+    draft->output          = model.output;
+    draft->state_update    = model.state_update;
+    draft->state_update_b  = model.state_update_b;
+
+    auto & dhp = draft->hparams;
+    const uint32_t first = hp.loop_end;
+    const uint32_t skip  = (hp.loop_end - hp.loop_start) * (hp.n_loops - 1);
+    auto drop = [&](auto & v) { v.erase(v.begin() + first, v.begin() + first + skip); };
+    drop(draft->layers);
+    drop(draft->buft_layer);
+    drop(draft->default_layer_device);
+    for (uint32_t il = first; il + skip < hp.n_layer; ++il) {
+        dhp.n_head_arr[il]          = hp.n_head_arr[il + skip];
+        dhp.n_head_kv_arr[il]       = hp.n_head_kv_arr[il + skip];
+        dhp.recurrent_layer_arr[il] = hp.recurrent_layer_arr[il + skip];
+    }
+    dhp.n_loops = 1;
+    dhp.n_layer = dhp.n_layer_all = hp.n_layer - skip;
+
+    llm_prepare_dory2(*draft);
+    return draft;
+}
+
 // Mainline GGUFs store the MiniMax-M3 indexer projections as F32, although their values are usually exact in BF16.
 static void llm_minimaxm3_indexer_to_bf16(llama_model & model, bool uses_mmap) {
     std::vector<ggml_tensor *> exact;
@@ -4908,7 +5068,12 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
     if (model.hparams.n_layer_phys > 0 && model.hparams.n_layer_all > model.hparams.n_layer_phys) {
         loop_visits.assign(n_layer, 0);
         for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
-            ++loop_visits[model.hparams.phys_layer(il)];
+            if (model.hparams.kv_slot(il) == il) {
+                ++loop_visits[model.hparams.phys_layer(il)];
+            }
+        }
+        if (model.use_loop_draft) {
+            for (auto & n : loop_visits) ++n;
         }
     }
     std::vector<double> result(n_layer+1, 0);
@@ -5007,8 +5172,9 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
             output_misc_size += size;
             continue;
         }
-        if (model.arch == LLM_ARCH_INKLING2_LOOP && (name == "output_res_query.weight" ||
-                name == "loop_res_query.weight" || name == "loop_kv_res_query.weight")) {
+        if ((model.arch == LLM_ARCH_INKLING2_LOOP && (name == "output_res_query.weight" ||
+                name == "loop_res_query.weight" || name == "loop_kv_res_query.weight")) ||
+            (model.arch == LLM_ARCH_DORY2 && (name.rfind("loop_", 0) == 0 || name.rfind("state_", 0) == 0))) {
             output_misc_size += size;
             continue;
         }
@@ -5714,6 +5880,17 @@ static bool llm_load_tensors(
                 }
             }
             } else {
+                if (model.arch == LLM_ARCH_DORY2) {
+                    // large batches copy the K/V cache of the layers on the CPU to the GPU, two layers at a time
+                    size_t kv = 0;
+                    for (int il = 0; il < n_layer; ++il) {
+                        kv = std::max(kv, model.cache_size(il, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn,
+                                    n_seq_max, flash_attn, swa_compress, n_ubatch));
+                    }
+                    size_t copies = 2*kv + sizeof(ggml_fp16_t)*max_ctx_size*n_ubatch;
+                    if (model.use_loop_draft) copies *= 2;
+                    for (auto & mem : device_mem) mem -= std::min(mem, copies);
+                }
                 int id = model.devices.size() - 1;
                 for (int il = n_layer; il >= 0; --il) {
                     if (device_mem[id] >= layer_sizes[il]) {
@@ -6218,6 +6395,12 @@ static bool llm_load_tensors(
     if (!dry_run && model.arch == LLM_ARCH_DORY) {
         llm_fold_dory_scales(model);
     }
+    if (model.arch == LLM_ARCH_DORY2) {
+        llm_prepare_dory2(model);
+        if (model.use_loop_draft) {
+            model.loop_draft = llm_make_dory2_loop_draft(model);
+        }
+    }
     if (!dry_run && model.arch == LLM_ARCH_MINIMAX_M3 && model.dsa) {
         llm_minimaxm3_indexer_to_bf16(model, ml.use_mmap);
     }
@@ -6370,6 +6553,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         model.hparams.vocab_only = params.vocab_only;
 
         model.mtp = params.mtp;
+        model.use_loop_draft = params.loop_draft;
         // MiniMax-M3 sparse attention runs only without GPU devices (see llama_init_from_model), so do not load its indexer
         model.dsa = params.dsa && llama_get_device_count(model, 0) == 0;
 
@@ -6431,6 +6615,10 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
         if (params.vocab_only) {
             LLAMA_LOG_INFO("%s: vocab only - skipping tensors\n", __func__);
             return 0;
+        }
+
+        if (model.use_loop_draft && (model.arch != LLM_ARCH_DORY2 || model.hparams.n_loops < 2)) {
+            throw std::runtime_error("the draft stage requires a draft model (-md), or a Dory 2.0 model with two or more loops");
         }
 
         if (!llm_load_tensors(
@@ -8029,6 +8217,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 }
             } else {
 
+            // an F16 mask can be wider than n_tokens (padded K/V for non-causal flash attention)
+            const int64_t n_stride_f16 = data_f16 ? lctx.inp_KQ_mask->ne[0] : n_tokens;
             for (int h = 0; h < 1; ++h) {
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_seq_id seq_id = batch.seq_id[j][0];
@@ -8050,7 +8240,7 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                             data[h*(n_tokens*n_tokens) + j*n_stride + i] = f;
                         }
                         if (data_f16) {
-                            data_f16[h*(n_tokens*n_tokens) + j*n_tokens + i] = ggml_fp32_to_fp16(f);
+                            data_f16[j*n_stride_f16 + i] = ggml_fp32_to_fp16(f);
                         }
 
                         if (data_swa || data_swa_f16) {
@@ -8080,11 +8270,15 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                     }
                     if (data_f16) {
                         auto h_inf = ggml_fp32_to_fp16(-INFINITY);
-                        for (int i = n_tokens; i < n_stride; ++i) {
-                            data_f16[h*(n_tokens*n_tokens) + j*n_stride + i] = h_inf;
+                        for (int i = n_tokens; i < n_stride_f16; ++i) {
+                            data_f16[j*n_stride_f16 + i] = h_inf;
                         }
                     }
                 }
+            }
+            if (data_f16) {
+                // the rows after n_tokens: some backends (Metal) read them
+                std::fill(data_f16 + n_tokens*n_stride_f16, data_f16 + ggml_nelements(lctx.inp_KQ_mask), ggml_fp32_to_fp16(-INFINITY));
             }
 
             } // end else (non-flash or non-causal-model path)
@@ -10296,6 +10490,7 @@ struct llama_model_params llama_model_default_params() {
         /*.merge_qkv                   =*/ false,
         /*.merge_up_gate_exps          =*/ false,
         /*.mtp                         =*/ false,
+        /*.loop_draft                  =*/ false,
         /*.dsa                         =*/ false,
         /*.dry_run                     =*/ false,
         /*.flash_attn                  =*/ true,
@@ -10629,6 +10824,10 @@ struct llama_model * llama_model_load_from_file(
     return model;
 }
 
+struct llama_model * llama_model_get_loop_draft(const struct llama_model * model) {
+    return model->loop_draft.get();
+}
+
 void llama_free_model(struct llama_model * model) {
     auto & all_models = llama_all_loaded_models();
     for (auto it = all_models.begin(); it != all_models.end(); ++it) {
@@ -10735,6 +10934,42 @@ static void llama_set_op_offload(llama_context & lctx, int op, bool on_or_off) {
         lctx.offload_mul_mat_id = on_or_off;
     }
     ggml_backend_sched_set_op_offload(lctx.sched, ggml_op(op), on_or_off);
+}
+
+// Flash attention in the BERT encoders is only a gain when the backend of each layer has a kernel for the
+// head size. Without one the scheduler moves the node to the CPU and copies K and V for every layer.
+static bool llama_encoder_fa_supported(const llama_context & ctx) {
+    const auto & hparams = ctx.model.hparams;
+
+    ggml_init_params params = { 32*ggml_tensor_overhead(), nullptr, /*no_alloc=*/ true };
+    ggml_context * ctx0 = ggml_init(params);
+
+    const int64_t n_kv = GGML_PAD(ctx.cparams.n_ubatch, llama_kv_cache::get_padding(/*flash_attn=*/ true));
+
+    bool supported = true;
+    // the CUDA backend can choose another kernel for a few tokens
+    for (const int64_t n_tokens : { int64_t(1), int64_t(ctx.cparams.n_ubatch) }) {
+        // the same types and shapes as in build_bert()
+        ggml_tensor * q    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hparams.n_embd_head_k(0), n_tokens, hparams.n_head());
+        ggml_tensor * k    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, hparams.n_embd_head_k(0), n_kv,     hparams.n_head_kv());
+        ggml_tensor * v    = ggml_new_tensor_3d(ctx0, GGML_TYPE_F16, hparams.n_embd_head_v(0), n_kv,     hparams.n_head_kv());
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_kv, GGML_PAD(n_tokens, GGML_KQ_MASK_PAD));
+        ggml_tensor * fa   = ggml_flash_attn_ext(ctx0, q, k, v, mask, 1.0f, hparams.f_max_alibi_bias, 0.0f);
+        ggml_flash_attn_ext_set_prec(fa, GGML_PREC_F32);
+
+        for (ggml_backend_t backend : ctx.backends) {
+            if (backend == ctx.backend_cpu || ggml_backend_supports_op(backend, fa)) {
+                continue;
+            }
+            for (const auto & layer : ctx.model.buft_layer) {
+                if (ggml_backend_supports_buft(backend, layer.buft)) {
+                    supported = false;
+                }
+            }
+        }
+    }
+    ggml_free(ctx0);
+    return supported;
 }
 
 struct llama_context * llama_init_from_model(
@@ -11373,6 +11608,13 @@ struct llama_context * llama_init_from_model(
         }
         ctx->backends.push_back(ctx->backend_cpu);
 
+        if (cparams.flash_attn &&
+            (model->arch == LLM_ARCH_BERT || model->arch == LLM_ARCH_NOMIC_BERT || model->arch == LLM_ARCH_JINA_BERT_V2) &&
+            !llama_encoder_fa_supported(*ctx)) {
+            LLAMA_LOG_WARN("%s: the GPU backend has no flash attention kernel for this model, disabling flash attention\n", __func__);
+            cparams.flash_attn = false;
+        }
+
         if (params.cpu_affinity != NULL && params.n_cpu_affinity > 0) {
             llama_set_cpu_affinity(ctx, params.cpu_affinity, params.n_cpu_affinity);
         }
@@ -11622,7 +11864,7 @@ struct llama_context * llama_init_from_model(
                 }
             }
 
-            if (model->arch == LLM_ARCH_NEMOCHONK && cparams.mtp_op_type == MTP_OP_NONE &&
+            if (model->hparams.nemochonk_gdp_householder_count > 0 && cparams.mtp_op_type == MTP_OP_NONE &&
                     cparams.n_seq_max > 1 && n_tokens > 1) {
                 const int n_seqs = std::min(n_tokens, (int) cparams.n_seq_max);
                 llama_batch batch = llama_batch_init(n_seqs, 0, 1);
@@ -11635,7 +11877,7 @@ struct llama_context * llama_init_from_model(
                 gf = llm_build_context::llama_build_graph(*ctx, batch, true, cparams.worst_graph_tokens);
                 llama_batch_free(batch);
                 if (!gf || !ggml_backend_sched_reserve(ctx->sched, gf)) {
-                    LLAMA_LOG_ERROR("%s: failed to reserve the NemoChonk multi-sequence graph\n", __func__);
+                    LLAMA_LOG_ERROR("%s: failed to reserve the multi-sequence graph\n", __func__);
                     llama_free(ctx);
                     return nullptr;
                 }
@@ -11947,6 +12189,7 @@ enum llama_rope_type llama_rope_type(const struct llama_model * model) {
     switch (model->arch) {
         // these models do not use RoPE
         case LLM_ARCH_NEMOCHONK:
+        case LLM_ARCH_DORY2:
         case LLM_ARCH_GPT2:
         case LLM_ARCH_GPTJ:
         case LLM_ARCH_MPT:
